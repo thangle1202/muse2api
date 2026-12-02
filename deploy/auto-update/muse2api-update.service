@@ -1,0 +1,9 @@
+[Unit]
+Description=Update the muse2api container to the latest repository commit when the bridge is idle
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/muse2api-update
+TimeoutStartSec=1800
