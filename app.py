@@ -129,7 +129,10 @@ class AccountPoolManager:
 
     def acquire(self, account_id: str | None = None, preferred_id: str | None = None,
                 rotate: bool = True, force_rotate: bool = False,
-                timeout: float = 60.0) -> dict:
+                timeout: float = 60.0, avoid_ids=None) -> dict:
+        # avoid_ids: accounts to skip while any other enabled account exists (e.g. one that just returned a
+        # weak clip); with no other enabled account they are used anyway.
+        avoid = set(avoid_ids or [])
         deadline = time.monotonic() + timeout
         with self.cond:
             while True:
@@ -145,12 +148,16 @@ class AccountPoolManager:
                         self.busy_accounts.add(account_id)
                         return acc
                 else:
-                    pref = preferred_id if preferred_id not in self.busy_accounts else None
+                    blocked = set(self.busy_accounts)
+                    if avoid and any(a.get("enabled", True) and a.get("cookies") and a["id"] not in avoid
+                                     for a in self.store.accounts):
+                        blocked |= avoid
+                    pref = preferred_id if preferred_id not in blocked else None
                     acc = self.store.pick_account(
                         preferred_id=pref,
                         rotate=rotate,
                         force_rotate=force_rotate,
-                        exclude_ids=self.busy_accounts
+                        exclude_ids=blocked
                     )
                     if acc:
                         self.busy_accounts.add(acc["id"])
@@ -434,6 +441,10 @@ class VideoRequest(BaseModel):
     image: Any = None
     image_url: Any = None
     reference_image: str | None = None
+    # True sends the prompt to Muse exactly as given, without the built-in Chinese first-frame/ratio wrapper.
+    raw_prompt: bool = False
+    # Account IDs to skip when another enabled account exists (a caller retrying a weak clip elsewhere).
+    avoid_accounts: list[str] | None = None
 
 
 class ChatMessage(BaseModel):
@@ -718,6 +729,8 @@ def parse_tool_calls(text: str) -> tuple[list[dict] | None, str]:
 
 def build_video_prompt(r: VideoRequest) -> str:
     user_prompt = r.prompt.strip()
+    if r.raw_prompt:
+        return user_prompt
     ar = (r.aspect_ratio or "").strip().lower()
     sz = (r.size or "").strip().lower()
     dur = r.duration or 6
@@ -851,7 +864,7 @@ def _pos(v) -> bool:
 def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
-                    on_acquired=None) -> tuple[dict, str | None]:
+                    on_acquired=None, avoid_ids=None) -> tuple[dict, str | None]:
     # Browser ownership covers account selection, retry and cleanup, not just generate().
     deadline = time.monotonic() + max(1, timeout)
     if not GEN_LOCK.acquire(timeout=max(1, timeout)):
@@ -863,18 +876,18 @@ def _run_generation(prompt: str, kind: str, timeout: int,
             except Exception:
                 pass
         return _run_generation_locked(prompt, kind, timeout, account_id,
-                                      on_progress, reference_image, deadline=deadline)
+                                      on_progress, reference_image, deadline=deadline, avoid_ids=avoid_ids)
     finally:
         GEN_LOCK.release()
 
 
 def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
-                    reference_image: str | None = None, deadline=None) -> tuple[dict, str | None]:
+                    reference_image: str | None = None, deadline=None, avoid_ids=None) -> tuple[dict, str | None]:
     remaining_wait = int(deadline - time.monotonic()) if deadline is not None else timeout
     acc = ACCOUNT_POOL.acquire(account_id=account_id,
                                preferred_id=getattr(engine, "current_acc_id", None),
-                               timeout=max(1, remaining_wait))
+                               timeout=max(1, remaining_wait), avoid_ids=avoid_ids)
     cur_acc = acc
     last_exc = None
     try:
@@ -891,7 +904,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 rem = int(deadline - time.monotonic()) if deadline is not None else timeout
                 if rem <= 0:
                     break
-                alt = ACCOUNT_POOL.acquire(rotate=True, force_rotate=True, timeout=rem)
+                alt = ACCOUNT_POOL.acquire(rotate=True, force_rotate=True, timeout=rem, avoid_ids=avoid_ids)
                 if not alt or (old_id and alt["id"] == old_id):
                     if alt:
                         cur_acc = alt
@@ -1182,7 +1195,8 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
             def prog_cb(p):
                 store.update_task(task["id"], progress=p)
             res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
-                                          reference_image=ref_img, on_acquired=_on_acquired)
+                                          reference_image=ref_img, on_acquired=_on_acquired,
+                                          avoid_ids=req.avoid_accounts)
             vurl = media_url(res["filename"])
             store.update_task(task["id"], status="completed", progress=100, account=acc_id,
                               elapsed=round(time.time() - timing["t0"], 1),
