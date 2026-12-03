@@ -21,7 +21,6 @@ CONTAINER=${CONTAINER:-muse2api}
 IMAGE=${IMAGE:-muse2api}
 PORT=${PORT:-18610}
 DOCKER=${DOCKER:-docker}
-CURL=${CURL:-curl}
 STALE_SECONDS=${STALE_SECONDS:-1800}   # a task "processing" longer than this is stuck and does not block updates
 HEALTH_WAIT=${HEALTH_WAIT:-90}
 LOCK_FILE=${LOCK_FILE:-/run/lock/muse2api-update.lock}
@@ -34,21 +33,40 @@ exec 9>"$LOCK_FILE"
 flock -n 9 || { log "another run is in progress"; exit 0; }
 mkdir -p "$STATE_DIR"
 
-key(){ sed -n 's/^MUSE2API_KEY=//p' "$ENV_FILE" | tail -n1; }
-# Prints the HTTP status of a bridge admin call; the body goes to $2 when given.
-bridge(){ local out=${2:-/dev/null}; "$CURL" -s -m 15 -o "$out" -w '%{http_code}' -H @<(printf 'Authorization: Bearer %s\n' "$(key)") "http://127.0.0.1:$PORT$1" || echo 000; }
+# Bridge calls use python3 (not curl: Ubuntu's snap curl cannot read the script's temporary files). The key is
+# read from the env file inside python and never appears on a command line or in the log.
+BRIDGE_BASE=${BRIDGE_BASE:-http://127.0.0.1:$PORT}
+# Prints the HTTP status of a bridge admin GET (000 when unreachable); the body goes to $2 when given.
+bridge(){
+  python3 - "$BRIDGE_BASE$1" "$ENV_FILE" "${2:-}" <<'PY'
+import sys, urllib.request, urllib.error
+url, env, out = sys.argv[1], sys.argv[2], sys.argv[3]
+key = ""
+for line in open(env):
+    if line.startswith("MUSE2API_KEY="): key = line.split("=", 1)[1].strip()
+req = urllib.request.Request(url, headers={"Authorization": "Bearer " + key})
+try:
+    with urllib.request.urlopen(req, timeout=15) as r: code, body = r.status, r.read()
+except urllib.error.HTTPError as e: code, body = e.code, b""
+except Exception: code, body = 0, b""
+if out: open(out, "wb").write(body)
+print(f"{code:03d}")
+PY
+}
 
 # Number of queued/processing video tasks (stuck ones ignored); "unknown" when the bridge cannot be read.
 busy_tasks(){
-  local body; body=$(mktemp)
-  if [ "$(bridge /admin/tasks?limit=50 "$body")" != 200 ]; then rm -f "$body"; echo unknown; return; fi
-  python3 - "$body" "$STALE_SECONDS" <<'PY'
+  local body n; body=$(mktemp)
+  if [ "$(bridge '/admin/tasks?limit=50' "$body")" != 200 ]; then rm -f "$body"; echo unknown; return; fi
+  n=$(python3 - "$body" "$STALE_SECONDS" <<'PY' 2>/dev/null || true
 import json, sys, time
 data = json.load(open(sys.argv[1])); stale = float(sys.argv[2]); now = time.time()
 tasks = data.get("tasks", data) if isinstance(data, dict) else data
 print(sum(1 for t in tasks if t.get("status") in ("queued", "processing") and now - float(t.get("created_at") or now) < stale))
 PY
+)
   rm -f "$body"
+  case "$n" in ''|*[!0-9]*) echo unknown;; *) echo "$n";; esac
 }
 
 run_container(){ # $1 = image tag
