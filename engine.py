@@ -25,6 +25,18 @@ from cdp import CDP, http_json
 
 log = logging.getLogger("muse2api")
 
+# Muse 会话 ID（/thread/<uuid>）。调用方可把上一段视频所在的会话 ID 传回来，在同一会话里接着生成下一段。
+_THREAD_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_VIDEO_EXTS = (".mp4", ".webm", ".mov")
+
+
+def valid_thread_id(value) -> bool:
+    return isinstance(value, str) and bool(_THREAD_ID.match(value))
+
+
+def _is_video_att(a: dict) -> bool:
+    return bool(a.get("hasVideo")) or bool(a.get("vSrc")) or (a.get("src") or "").endswith(_VIDEO_EXTS)
+
 ATT_SEL = '[data-testid^="hatch-chat-attachment-presentation-"]'
 
 # 决定账号生死的核心 cookie（缺失或过期 = 会话失效）
@@ -410,6 +422,55 @@ class MuseEngine:
         except Exception:
             pass
 
+    def current_thread_id(self) -> str | None:
+        """当前页面所在的 Muse 会话 ID；仍在 /thread/new 时返回 None。"""
+        try:
+            path = self.page.js("window.location.pathname") or ""
+        except Exception:  # noqa: BLE001
+            return None
+        m = re.match(r"^/thread/([0-9a-f-]{36})/?$", str(path))
+        return m.group(1) if m and valid_thread_id(m.group(1)) else None
+
+    def open_thread(self, thread_id: str, timeout: float = 25.0) -> bool:
+        """打开已有会话以便接着生成。等到历史消息与其中的视频附件都加载稳定后才返回 True，
+        这样旧视频不会被误认为新成品；打不开（会话不存在/属于别的账号/仍在生成）时返回 False。"""
+        if not self.page or not valid_thread_id(thread_id):
+            return False
+        target = "/thread/" + thread_id
+        try:
+            self.page.js("""(function(){
+                var d = document.querySelector('[role="dialog"]');
+                if (d) { var b = d.querySelector('button[aria-label*="close" i], button'); if (b) b.click(); }
+            })()""")
+            if (self.page.js("window.location.pathname") or "").rstrip("/") != target:
+                self.page.send("Page.navigate", {"url": "https://muse.ai" + target})
+            t_end = time.time() + timeout
+            last, stable = None, 0
+            while time.time() < t_end:
+                time.sleep(0.5)
+                state = self.page.js("""(function(){
+                    var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
+                        || document.querySelector('button[aria-label*="Stop" i]'));
+                    var bubbles = document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]').length;
+                    return JSON.stringify({path: window.location.pathname.replace(/\\/$/, ''),
+                        ready: document.readyState === 'complete' && !!document.querySelector('textarea'),
+                        stop: hasStop, bubbles: bubbles});
+                })()""")
+                st = json.loads(state) if state else {}
+                if st.get("path") != target or not st.get("ready") or st.get("stop") or not st.get("bubbles"):
+                    last, stable = None, 0
+                    continue
+                self._scroll_bottom()
+                snap = (st.get("bubbles"), sum(1 for a in self.attachments() if _is_video_att(a)))
+                stable = stable + 1 if snap == last else 0
+                last = snap
+                if stable >= 3 and snap[1] > 0:
+                    self._wait_ws_ready(self.page, timeout=12.0)
+                    return True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("打开会话 %s 失败: %s", thread_id, exc)
+        return False
+
     def ensure_page(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
         if self.page is not None and (account_id is None or getattr(self, "current_acc_id", None) == account_id):
             try:
@@ -742,7 +803,8 @@ class MuseEngine:
 
     def _wait_attachment(self, baseline_src: str, timeout: int, expect: str,
                          on_progress=None, base_agent_cnt: int = 0,
-                         base_att_cnt: int = 0, stop_event=None, baseline_sources=None) -> dict | None:
+                         base_att_cnt: int = 0, stop_event=None, baseline_sources=None,
+                         min_matching: int = 0) -> dict | None:
         baseline_sources = set(baseline_sources or ()) | {baseline_src}
         deadline = time.time() + timeout
         t_start = time.time()
@@ -776,7 +838,8 @@ class MuseEngine:
                 if is_match:
                     matching_atts.append(a)
 
-            att = matching_atts[-1] if matching_atts else None
+            # 接续会话时页面里已有旧视频：只有附件数真正增加才算出了新成品（旧视频换签名 URL 不算）。
+            att = matching_atts[-1] if len(matching_atts) >= max(1, min_matching) else None
             if att:
                 src = att.get("src") or ""
                 v_src = att.get("vSrc") or ""
@@ -1202,9 +1265,14 @@ class MuseEngine:
     def generate(self, cookies: dict, prompt: str, expect: str = "image",
                  timeout: int = 240, expires: dict | None = None, account_id: str | None = None,
                  on_progress=None, reference_image: str | None = None,
-                 stop_event=None) -> dict:
+                 stop_event=None, thread_id: str | None = None) -> dict:
         self.ensure_page(cookies, expires, account_id=account_id)
-        self.reset_thread(for_chat=False)
+        # thread_id：在该会话里接着生成（同一账号）；打不开就退回新会话，与以前一样。
+        continued = bool(thread_id) and self.open_thread(thread_id)
+        if thread_id and not continued:
+            log.info("会话 %s 无法接续，改用新会话", thread_id)
+        if not continued:
+            self.reset_thread(for_chat=False)
         self._scroll_bottom()
         if reference_image:
             self._attach_image(reference_image)
@@ -1215,13 +1283,19 @@ class MuseEngine:
         base = atts_before[-1] if atts_before else {}
         baseline_src = base.get("src") or ""
         base_agent_cnt = self._agent_count()
+        min_matching = 0
+        if continued:
+            pick = _is_video_att if expect == "video" else (lambda a: not _is_video_att(a))
+            min_matching = sum(1 for a in atts_before if pick(a)) + 1
         if self._send(prompt) not in ("clicked", "enter-sent"):
             raise MuseGenerationError("提示词发送未确认，已停止生成")
         att = self._wait_attachment(
             baseline_src, timeout, expect, on_progress=on_progress,
             base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),
-            stop_event=stop_event, baseline_sources=baseline_sources
+            stop_event=stop_event, baseline_sources=baseline_sources,
+            min_matching=min_matching
         )
+        thread_info = {"thread": self.current_thread_id(), "continued": continued}
         if not att:
             self._debug_dump("no-attachment")
             raise MuseGenerationError("等待生成超时，未出现新的生成结果")
@@ -1246,7 +1320,7 @@ class MuseEngine:
             return {"path": dst, "filename": name, "size": len(data), "ext": ext, "mime": mime,
                     "kind": kind,
                     "via": "blob", "attachment": att.get("tid"),
-                    "w": att.get("w"), "h": att.get("h")}
+                    "w": att.get("w"), "h": att.get("h"), **thread_info}
 
         path = self._download_fallback(selected_src)
         if not path:
@@ -1261,7 +1335,7 @@ class MuseEngine:
         return {"path": dst, "filename": name, "size": os.path.getsize(dst), "ext": ext, "mime": "",
                 "kind": kind,
                 "via": "download", "attachment": att.get("tid"),
-                "w": att.get("w"), "h": att.get("h")}
+                "w": att.get("w"), "h": att.get("h"), **thread_info}
 
     @staticmethod
     def _pick_ext(mime: str, url: str, expect: str) -> str:

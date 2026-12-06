@@ -45,7 +45,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
 from pydantic import BaseModel, Field
 
 from config import CFG
-from engine import ESSENTIAL_COOKIES, MuseAuthError, MuseEngine, MuseGenerationError
+from engine import ESSENTIAL_COOKIES, MuseAuthError, MuseEngine, MuseGenerationError, valid_thread_id
 from store import Store, account_expiry, min_expiry
 
 import sys
@@ -445,6 +445,11 @@ class VideoRequest(BaseModel):
     raw_prompt: bool = False
     # Account IDs to skip when another enabled account exists (a caller retrying a weak clip elsewhere).
     avoid_accounts: list[str] | None = None
+    # Continue in an existing Muse thread (the "thread" of an earlier completed task) on the account that owns it
+    # ("account" of that task), so consecutive clips of one video share one chat. When that account stays busy past
+    # MUSE2API_THREAD_WAIT seconds, is disabled or avoided, or the thread cannot be opened, a new chat is used.
+    thread_id: str | None = None
+    thread_account: str | None = None
 
 
 class ChatMessage(BaseModel):
@@ -864,7 +869,7 @@ def _pos(v) -> bool:
 def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
-                    on_acquired=None, avoid_ids=None) -> tuple[dict, str | None]:
+                    on_acquired=None, avoid_ids=None, continue_thread=None) -> tuple[dict, str | None]:
     # Browser ownership covers account selection, retry and cleanup, not just generate().
     deadline = time.monotonic() + max(1, timeout)
     if not GEN_LOCK.acquire(timeout=max(1, timeout)):
@@ -876,7 +881,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
             except Exception:
                 pass
         return _run_generation_locked(prompt, kind, timeout, account_id,
-                                      on_progress, reference_image, deadline=deadline, avoid_ids=avoid_ids)
+                                      on_progress, reference_image, deadline=deadline, avoid_ids=avoid_ids,
+                                      continue_thread=continue_thread)
     finally:
         GEN_LOCK.release()
 
@@ -893,13 +899,34 @@ def _is_text_only_refusal(exc) -> bool:
     return any(marker in msg for marker in _TEXT_ONLY_MARKERS)
 
 
+THREAD_WAIT = int(os.environ.get("MUSE2API_THREAD_WAIT", "120") or 120)
+
+
+def _acquire_thread_account(continue_thread, remaining_wait: int, avoid_ids=None):
+    """(account, thread_id) for continuing an earlier thread, or (None, None) to use a new chat on any account."""
+    if not continue_thread:
+        return None, None
+    thread_id, thread_account = continue_thread
+    if not valid_thread_id(thread_id) or not thread_account or thread_account in set(avoid_ids or ()):
+        return None, None
+    wait = max(1, min(int(remaining_wait), THREAD_WAIT))
+    try:
+        return ACCOUNT_POOL.acquire(account_id=thread_account, timeout=wait), thread_id
+    except (MuseGenerationError, MuseAuthError) as exc:
+        log.info("会话 %s 的账号 %s 不可用（%s），改用新会话", thread_id, thread_account, exc)
+        return None, None
+
+
 def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
-                    reference_image: str | None = None, deadline=None, avoid_ids=None) -> tuple[dict, str | None]:
+                    reference_image: str | None = None, deadline=None, avoid_ids=None,
+                    continue_thread=None) -> tuple[dict, str | None]:
     remaining_wait = int(deadline - time.monotonic()) if deadline is not None else timeout
-    acc = ACCOUNT_POOL.acquire(account_id=account_id,
-                               preferred_id=getattr(engine, "current_acc_id", None),
-                               timeout=max(1, remaining_wait), avoid_ids=avoid_ids)
+    acc, thread_id = _acquire_thread_account(continue_thread, remaining_wait, avoid_ids)
+    if acc is None:
+        acc = ACCOUNT_POOL.acquire(account_id=account_id,
+                                   preferred_id=getattr(engine, "current_acc_id", None),
+                                   timeout=max(1, remaining_wait), avoid_ids=avoid_ids)
     cur_acc = acc
     last_exc = None
     try:
@@ -909,6 +936,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             if attempt > 0:
                 if _is_text_only_refusal(last_exc):
                     break
+                thread_id = None  # 备用账号看不到原账号的会话
                 old_id = cur_acc["id"] if cur_acc else None
                 if old_id:
                     ACCOUNT_POOL.release(old_id)
@@ -934,7 +962,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 res = engine.generate(cur_acc["cookies"], prompt, expect=kind,
                                       timeout=remaining, expires=cur_acc.get("cookies_exp"),
                                       account_id=cur_acc["id"], on_progress=on_progress,
-                                      reference_image=reference_image)
+                                      reference_image=reference_image,
+                                      **({"thread_id": thread_id} if thread_id else {}))
                 store.mark(cur_acc["id"], True, "")
                 _sync_cookies(cur_acc["id"])
                 return res, cur_acc["id"]
@@ -1208,9 +1237,11 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
                 store.update_task(task["id"], progress=p)
             res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
                                           reference_image=ref_img, on_acquired=_on_acquired,
-                                          avoid_ids=req.avoid_accounts)
+                                          avoid_ids=req.avoid_accounts,
+                                          continue_thread=(req.thread_id, req.thread_account) if req.thread_id else None)
             vurl = media_url(res["filename"])
             store.update_task(task["id"], status="completed", progress=100, account=acc_id,
+                              thread=res.get("thread"), thread_continued=bool(res.get("continued")),
                               elapsed=round(time.time() - timing["t0"], 1),
                               url=vurl,
                               video={"url": vurl},
