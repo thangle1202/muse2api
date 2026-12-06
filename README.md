@@ -71,6 +71,12 @@ curl http://localhost:18610/v1/chat/completions \
 
 Image generation is available at `/v1/images/generations` and video generation at `/v1/videos`. Video requests return a task ID; poll `/v1/videos/{task_id}` for completion. Generated files are served from `/v1/media/{filename}`.
 
+A completed video task also reports `account` and `thread` (the Muse chat ID from `muse.ai/thread/<id>`). To make
+the next part of the same video in that chat, send `thread_id` and `thread_account` with the next `/v1/videos`
+request. The bridge waits up to `MUSE2API_THREAD_WAIT` seconds (default 120) for that account; if the account stays
+busy, is disabled or listed in `avoid_accounts`, or the chat cannot be opened, it uses a new chat and the task
+reports `thread_continued: false`. A retry on a backup account always uses a new chat.
+
 ## Configuration
 
 | Variable | Default | Description |
