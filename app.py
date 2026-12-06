@@ -881,6 +881,18 @@ def _run_generation(prompt: str, kind: str, timeout: int,
         GEN_LOCK.release()
 
 
+# Muse 以聊天文字作答、未产出媒体（多为内容拒绝）时，换号重试只会再被拒一次并白白消耗备用账号额度。
+# engine.py 抛出“模型未生成媒体，仅返回文本: …”，旧版本抛出“未产出媒体附件，仅返回了文本回复”，两种都要识别。
+_TEXT_ONLY_MARKERS = ("仅返回文本", "仅返回了文本回复")
+
+
+def _is_text_only_refusal(exc) -> bool:
+    if exc is None:
+        return False
+    msg = str(exc)
+    return any(marker in msg for marker in _TEXT_ONLY_MARKERS)
+
+
 def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None, deadline=None, avoid_ids=None) -> tuple[dict, str | None]:
@@ -895,7 +907,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             if deadline is not None and time.monotonic() >= deadline:
                 raise MuseGenerationError("任务总等待时限已到，停止重试")
             if attempt > 0:
-                if last_exc and "未产出媒体附件，仅返回了文本回复" in str(last_exc):
+                if _is_text_only_refusal(last_exc):
                     break
                 old_id = cur_acc["id"] if cur_acc else None
                 if old_id:
