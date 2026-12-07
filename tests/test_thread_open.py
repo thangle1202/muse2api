@@ -87,6 +87,32 @@ def test_gives_up_within_the_timeout_and_logs_the_reason(caplog=None):
     assert any("no-video-in-history" in m for m in records), records
 
 
+def test_ignores_a_stop_button_that_never_goes_away():
+    # Muse keeps "Stop task" for minutes after the video arrived: only the video matters (owner, 2026-12-07).
+    ok, page, clock = run(lambda t, n: ready(stop=True))
+    assert ok and page.navigations == 1 and clock.now - 1000.0 < 20
+
+
+def test_stop_if_shown_clicks_stop_and_waits_for_it_to_go():
+    clock = Clock()
+    eng = MuseEngine.__new__(MuseEngine)
+    clicked = []
+
+    class P:
+        def js(self, script, *_a, **_k):
+            if script.endswith("(true)"):
+                clicked.append(clock.now)
+                return "clicked"
+            return "none" if clicked and clock.now - clicked[0] >= 1 else "present"
+
+    eng._ensure_local().page = P()
+    with patch.object(engine_mod, "time", clock):
+        assert eng.stop_if_shown() == "stopped" and len(clicked) == 1
+        clicked.clear()
+        eng.page.js = lambda script, *_a, **_k: "none"
+        assert eng.stop_if_shown() == "none" and not clicked
+
+
 def test_default_timeout_is_configurable():
     assert MuseEngine.THREAD_OPEN_TIMEOUT >= 25
 

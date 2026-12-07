@@ -444,8 +444,8 @@ class MuseEngine:
 
     # 打开会话的总等待时间（秒）。上一段视频刚完成时 Muse 仍可能显示 Stop 或在懒加载历史视频；
     # 25 秒常常不够（videoaiaff 实测 2026-12-07：4 次接续里 2 次超时退回新会话）；60 秒时几乎每次接续都因
-    # still-generating 退回新会话，所以默认等 3 分钟（2026-12-07 业主决定）。
-    THREAD_OPEN_TIMEOUT = float(os.environ.get("MUSE2API_THREAD_OPEN_TIMEOUT", "180") or 180)
+    # still-generating 退回新会话，等 3 分钟实测也没用（Stop 一直不消失），现在不再等 Stop，默认 60 秒只用于页面与历史加载。
+    THREAD_OPEN_TIMEOUT = float(os.environ.get("MUSE2API_THREAD_OPEN_TIMEOUT", "60") or 60)
 
     def open_thread(self, thread_id: str, timeout: float | None = None) -> bool:
         """打开已有会话以便接着生成。等到历史消息与其中的视频附件都加载稳定后才返回 True，
@@ -483,8 +483,6 @@ class MuseEngine:
                         reason = "path=" + str(st.get("path"))[:60]
                     elif not st.get("ready"):
                         reason = "page-not-ready"
-                    elif st.get("stop"):
-                        reason = "still-generating"
                     elif not st.get("bubbles"):
                         reason = "no-messages"
                     else:
@@ -492,6 +490,9 @@ class MuseEngine:
                     if reason:
                         last, stable = None, 0
                         continue
+                    # 业主决定（2026-12-07）：只看视频是否已出，不看 Stop 按钮——Muse 在视频交付后
+                    # 3 分钟以上仍显示 Stop，等它没有意义。记下 Stop 是否还在，发送失败时好退回新会话。
+                    self._thread_stop_shown = bool(st.get("stop"))
                     self._scroll_bottom()
                     snap = (st.get("bubbles"), sum(1 for a in self.attachments() if _is_video_att(a)))
                     reason = "no-video-in-history" if not snap[1] else "settling"
@@ -513,6 +514,29 @@ class MuseEngine:
             self._log_chat_state("still-generating", thread_id)
         log.warning("打开会话 %s 失败（%.0f 秒）：%s", thread_id, total, reason)
         return False
+
+    _STOP_JS = ("(function(){var b=document.querySelector('[data-testid=\"hatch-composer-stop-button\"]')"
+                "||document.querySelector('button[aria-label*=\"Stop\" i]')||document.querySelector('button[aria-label*=\"停止\"]');"
+                "if(!b)return 'none';if(arguments[0]){b.click();return 'clicked';}return 'present';})")
+
+    def stop_if_shown(self, wait: float = 6.0) -> str:
+        """视频已在会话里时 Muse 仍可能显示 Stop task（实测 3 分钟以上不消失，业主 2026-12-07）：
+        直接点 Stop，再等它消失，这样下一段才能发出去。返回 none / stopped / still-shown。"""
+        try:
+            if self.page.js(self._STOP_JS + "(false)") == "none":
+                return "none"
+            self.page.js(self._STOP_JS + "(true)")
+            t_end = time.time() + wait
+            while time.time() < t_end:
+                time.sleep(0.4)
+                if self.page.js(self._STOP_JS + "(false)") == "none":
+                    log.info("已点 Stop 并确认消失，继续发送下一段")
+                    return "stopped"
+            log.warning("已点 Stop，但 %.0f 秒后按钮仍在", wait)
+            return "still-shown"
+        except Exception as exc:  # noqa: BLE001
+            log.warning("点 Stop 失败：%s", str(exc)[:120])
+            return "error"
 
     def ensure_page(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
         if self.page is not None and (account_id is None or getattr(self, "current_acc_id", None) == account_id):
@@ -1343,28 +1367,40 @@ class MuseEngine:
         self.ensure_page(cookies, expires, account_id=account_id)
         # thread_id：在该会话里接着生成（同一账号）；打不开就退回新会话，与以前一样。
         continued = bool(thread_id) and self.open_thread(thread_id)
+        if continued and getattr(self, "_thread_stop_shown", False):
+            self.stop_if_shown()
         if thread_id and not continued:
             log.info("会话 %s 无法接续，改用新会话", thread_id)
         if not continued:
             self.reset_thread(for_chat=False)
         self._scroll_bottom()
-        if reference_image:
-            self._attach_image(reference_image)
-        else:
-            self._clear_attachments()
-        atts_before = self.attachments()
-        baseline_sources = {a.get(k) for a in atts_before for k in ("src", "vSrc", "iSrc") if a.get(k)}
-        base = atts_before[-1] if atts_before else {}
-        baseline_src = base.get("src") or ""
-        base_agent_cnt = self._agent_count()
-        min_matching = 0
-        if continued:
-            pick = _is_video_att if expect == "video" else (lambda a: not _is_video_att(a))
-            min_matching = sum(1 for a in atts_before if pick(a)) + 1
-        positional = expect == "video"
-        if positional:
-            self._mark_sent_user_bubbles()
-        if self._send(prompt) not in ("clicked", "enter-sent"):
+        for sending in (1, 2):
+            if reference_image:
+                self._attach_image(reference_image)
+            else:
+                self._clear_attachments()
+            atts_before = self.attachments()
+            baseline_sources = {a.get(k) for a in atts_before for k in ("src", "vSrc", "iSrc") if a.get(k)}
+            base = atts_before[-1] if atts_before else {}
+            baseline_src = base.get("src") or ""
+            base_agent_cnt = self._agent_count()
+            min_matching = 0
+            if continued:
+                pick = _is_video_att if expect == "video" else (lambda a: not _is_video_att(a))
+                min_matching = sum(1 for a in atts_before if pick(a)) + 1
+            positional = expect == "video"
+            if positional:
+                self._mark_sent_user_bubbles()
+            sent = self._send(prompt) in ("clicked", "enter-sent")
+            if sent:
+                break
+            if sending == 1 and continued:
+                # 接续的会话里 Stop 仍在时可能发不出去：退回新会话再发一次（只发生在确认未发出之后）。
+                log.warning("会话接续发送未确认（Stop=%s），改用新会话重发", getattr(self, "_thread_stop_shown", None))
+                continued = False
+                self.reset_thread(for_chat=False)
+                self._scroll_bottom()
+                continue
             raise MuseGenerationError("提示词发送未确认，已停止生成")
         att = self._wait_attachment(
             baseline_src, timeout, expect, on_progress=on_progress,
