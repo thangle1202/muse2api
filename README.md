@@ -76,7 +76,7 @@ the next part of the same video in that chat, send `thread_id` and `thread_accou
 request. The bridge waits up to `MUSE2API_THREAD_WAIT` seconds (default 120) for that account; if the account stays
 busy, is disabled or listed in `avoid_accounts`, or the chat cannot be opened, it uses a new chat and the task
 reports `thread_continued: false`. A retry on a backup account always uses a new chat.
-Opening the chat waits up to `MUSE2API_THREAD_OPEN_TIMEOUT` seconds (default 60) for the page, the earlier messages
+Opening the chat waits up to `MUSE2API_THREAD_OPEN_TIMEOUT` seconds (default 180, raised from 60 on 2026-12-07 because Muse often keeps its Stop button for over a minute after a clip) for the page, the earlier messages
 and their video to load and for Muse to stop generating; after 60% of that time it reloads the chat once. When it
 still fails, the log names the condition it was stuck on (`still-generating`, `no-messages`, `no-video-in-history`,
 `page-not-ready`, a different path or an error).

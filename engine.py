@@ -443,8 +443,9 @@ class MuseEngine:
         return m.group(1) if m and valid_thread_id(m.group(1)) else None
 
     # 打开会话的总等待时间（秒）。上一段视频刚完成时 Muse 仍可能显示 Stop 或在懒加载历史视频；
-    # 25 秒常常不够（videoaiaff 实测 2026-12-07：4 次接续里 2 次超时退回新会话）。
-    THREAD_OPEN_TIMEOUT = float(os.environ.get("MUSE2API_THREAD_OPEN_TIMEOUT", "60") or 60)
+    # 25 秒常常不够（videoaiaff 实测 2026-12-07：4 次接续里 2 次超时退回新会话）；60 秒时几乎每次接续都因
+    # still-generating 退回新会话，所以默认等 3 分钟（2026-12-07 业主决定）。
+    THREAD_OPEN_TIMEOUT = float(os.environ.get("MUSE2API_THREAD_OPEN_TIMEOUT", "180") or 180)
 
     def open_thread(self, thread_id: str, timeout: float | None = None) -> bool:
         """打开已有会话以便接着生成。等到历史消息与其中的视频附件都加载稳定后才返回 True，
