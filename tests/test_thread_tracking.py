@@ -74,7 +74,18 @@ def dom_checks():
             assert eng._wait_attachment("", 1, "video", after_last_user=True, require_fresh_user=True) is None
             # collect mode (no send): the reply after the last user message is taken.
             assert eng._wait_attachment("", 1, "video", after_last_user=True)["vSrc"] == "blob:c3"
-            print("PASS DOM: reply after the sent message taken; unmounted history ignored; stale reply rejected")
+            # Diagnostic snapshot while Muse still works after the clip (logged, never changes behaviour).
+            page.js("document.body.innerHTML='<main>'+" + repr(USER.format(t="part 4") + REPLY.format(t="Clip 4 done", src="blob:v4")
+                    + '<div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg"><span>Searching memory for outfit notes</span></div>'
+                    + '<button data-testid="hatch-composer-stop-button" aria-label="Stop"></button>') + "+'</main>';")
+            eng._log_chat_state("still-generating", "t-1")
+            import json as _json
+            snap = _json.loads(Path(tmp, "debug-still-generating.json").read_text(encoding="utf-8"))["state"]
+            assert snap["stop"] and snap["videosAfter"] == 1 and snap["repliesAfter"] == 2, snap
+            assert "Searching memory for outfit notes" in snap["busy"], snap
+            assert snap["lastReplies"][-1] == "Searching memory for outfit notes", snap
+            print("PASS DOM: reply after the sent message taken; unmounted history ignored; stale reply rejected; "
+                  "chat snapshot logged")
         finally:
             eng.stop()
 

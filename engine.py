@@ -505,7 +505,11 @@ class MuseEngine:
                 reason = "error: " + str(exc)[:120]
             if time.time() >= t_end:
                 break
+            if reason == "still-generating":
+                self._log_chat_state("still-generating", thread_id)
             log.info("会话 %s 第一次打开未就绪（%s），重新加载再试", thread_id, reason)
+        if reason == "still-generating":
+            self._log_chat_state("still-generating", thread_id)
         log.warning("打开会话 %s 失败（%.0f 秒）：%s", thread_id, total, reason)
         return False
 
@@ -1374,7 +1378,10 @@ class MuseEngine:
                 # 提示词已发出：结果可能仍会出现在该会话里，交给调用方用 collect 去取，不在此会话重发。
                 raise MusePendingInThread("等待生成超时，结果可能仍在会话中", thread=thread_info["thread"])
             raise MuseGenerationError("等待生成超时，未出现新的生成结果")
-        return self._save_attachment(att, expect, thread_info)
+        saved = self._save_attachment(att, expect, thread_info)
+        if positional:
+            self._log_chat_state("after-result", thread_info["thread"])
+        return saved
 
     _MARK_SENT_JS = ("(function(){var n=0;document.querySelectorAll('[class*=chat-user-bubble]')"
                      ".forEach(function(b){b.setAttribute('data-m2a-sent','1');n++;});return n;})()")
@@ -1400,6 +1407,39 @@ class MuseEngine:
 
     # 补取只短暂占用浏览器：打开会话最多 25 秒、等成品最多 timeout 秒；没有就交给调用方稍后再来。
     COLLECT_OPEN_TIMEOUT = 25.0
+
+    # 诊断（videoaiaff 2026-12-07）：视频出来后 Muse 常继续显示 Stop 超过 60 秒，接续会话因此改用新会话。
+    # 记录此时会话里 Muse 在做什么：最后几条回复、视频数、Stop、页面上的进行中文字、侧栏最新条目。只写日志与调试文件。
+    _CHAT_SNAPSHOT_JS = """(function(){
+        var users = document.querySelectorAll('[class*=chat-user-bubble]');
+        var lastUser = users.length ? users[users.length-1] : null;
+        var agents = [].slice.call(document.querySelectorAll('div[class*="hatch-agent-bubble-bg"]'));
+        var after = agents.filter(function(b){ return !lastUser || (lastUser.compareDocumentPosition(b) & 4); });
+        var vids = [].slice.call(document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"] video'));
+        var vidsAfter = vids.filter(function(v){ return !lastUser || (lastUser.compareDocumentPosition(v) & 4); });
+        var stopEl = document.querySelector('[data-testid="hatch-composer-stop-button"]')
+            || document.querySelector('button[aria-label*="Stop" i]') || document.querySelector('button[aria-label*="停止"]');
+        var busy = [].slice.call(document.querySelectorAll('main *')).filter(function(e){
+            return e.children.length === 0 && /\\b(Searching|Saving|Recording|Rendering|Generating|Thinking|Working|Creating|Updating|memory)\\b/i.test(e.textContent || '');
+        }).map(function(e){ return (e.textContent || '').trim().slice(0, 80); }).slice(-6);
+        var side = [].slice.call(document.querySelectorAll('nav a, aside a')).map(function(a){ return (a.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 60); })
+            .filter(Boolean).slice(0, 4);
+        return JSON.stringify({path: location.pathname, stop: !!stopEl, stopLabel: stopEl ? (stopEl.getAttribute('aria-label') || stopEl.getAttribute('data-testid') || '') : '',
+            users: users.length, replies: agents.length, repliesAfter: after.length, videos: vids.length, videosAfter: vidsAfter.length,
+            lastReplies: after.slice(-3).map(function(b){ return (b.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 200); }),
+            busy: busy, sidebar: side});
+    })()"""
+
+    def _log_chat_state(self, tag: str, thread_id: str | None = None):
+        """把会话当前状态写进日志（单行 JSON）和 debug-<tag>.json；失败不影响主流程。"""
+        try:
+            info = self.page.js(self._CHAT_SNAPSHOT_JS) or "{}"
+            log.info("【会话诊断】%s %s %s", tag, thread_id or "", info[:1500])
+            with open(os.path.join(self.cfg.data_dir, f"debug-{tag}.json"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({"at": int(time.time()), "thread": thread_id, "state": json.loads(info)},
+                                   ensure_ascii=False))
+        except Exception:  # noqa: BLE001
+            pass
 
     def collect(self, cookies: dict, thread_id: str, expect: str = "video", timeout: int = 15,
                 expires: dict | None = None, account_id: str | None = None) -> dict:
