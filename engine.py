@@ -431,44 +431,71 @@ class MuseEngine:
         m = re.match(r"^/thread/([0-9a-f-]{36})/?$", str(path))
         return m.group(1) if m and valid_thread_id(m.group(1)) else None
 
-    def open_thread(self, thread_id: str, timeout: float = 25.0) -> bool:
+    # 打开会话的总等待时间（秒）。上一段视频刚完成时 Muse 仍可能显示 Stop 或在懒加载历史视频；
+    # 25 秒常常不够（videoaiaff 实测 2026-12-07：4 次接续里 2 次超时退回新会话）。
+    THREAD_OPEN_TIMEOUT = float(os.environ.get("MUSE2API_THREAD_OPEN_TIMEOUT", "60") or 60)
+
+    def open_thread(self, thread_id: str, timeout: float | None = None) -> bool:
         """打开已有会话以便接着生成。等到历史消息与其中的视频附件都加载稳定后才返回 True，
-        这样旧视频不会被误认为新成品；打不开（会话不存在/属于别的账号/仍在生成）时返回 False。"""
+        这样旧视频不会被误认为新成品；打不开（会话不存在/属于别的账号/仍在生成）时返回 False。
+        第一次等待超时后会重新导航一次再等；失败时在日志里写明卡在哪个条件上。"""
         if not self.page or not valid_thread_id(thread_id):
             return False
         target = "/thread/" + thread_id
-        try:
-            self.page.js("""(function(){
-                var d = document.querySelector('[role="dialog"]');
-                if (d) { var b = d.querySelector('button[aria-label*="close" i], button'); if (b) b.click(); }
-            })()""")
-            if (self.page.js("window.location.pathname") or "").rstrip("/") != target:
-                self.page.send("Page.navigate", {"url": "https://muse.ai" + target})
-            t_end = time.time() + timeout
-            last, stable = None, 0
-            while time.time() < t_end:
-                time.sleep(0.5)
-                state = self.page.js("""(function(){
-                    var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
-                        || document.querySelector('button[aria-label*="Stop" i]'));
-                    var bubbles = document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]').length;
-                    return JSON.stringify({path: window.location.pathname.replace(/\\/$/, ''),
-                        ready: document.readyState === 'complete' && !!document.querySelector('textarea'),
-                        stop: hasStop, bubbles: bubbles});
+        total = float(timeout if timeout is not None else self.THREAD_OPEN_TIMEOUT)
+        t_end = time.time() + total
+        reason = "not-started"
+        for attempt in (1, 2):
+            # 第一次用 60% 的时间；第二次重新导航（强制刷新页面），用剩下的时间。
+            attempt_end = time.time() + total * 0.6 if attempt == 1 else t_end
+            try:
+                self.page.js("""(function(){
+                    var d = document.querySelector('[role="dialog"]');
+                    if (d) { var b = d.querySelector('button[aria-label*="close" i], button'); if (b) b.click(); }
                 })()""")
-                st = json.loads(state) if state else {}
-                if st.get("path") != target or not st.get("ready") or st.get("stop") or not st.get("bubbles"):
-                    last, stable = None, 0
-                    continue
-                self._scroll_bottom()
-                snap = (st.get("bubbles"), sum(1 for a in self.attachments() if _is_video_att(a)))
-                stable = stable + 1 if snap == last else 0
-                last = snap
-                if stable >= 3 and snap[1] > 0:
-                    self._wait_ws_ready(self.page, timeout=12.0)
-                    return True
-        except Exception as exc:  # noqa: BLE001
-            log.warning("打开会话 %s 失败: %s", thread_id, exc)
+                if attempt == 2 or (self.page.js("window.location.pathname") or "").rstrip("/") != target:
+                    self.page.send("Page.navigate", {"url": "https://muse.ai" + target})
+                last, stable = None, 0
+                while time.time() < attempt_end:
+                    time.sleep(0.5)
+                    state = self.page.js("""(function(){
+                        var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
+                            || document.querySelector('button[aria-label*="Stop" i]'));
+                        var bubbles = document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]').length;
+                        return JSON.stringify({path: window.location.pathname.replace(/\\/$/, ''),
+                            ready: document.readyState === 'complete' && !!document.querySelector('textarea'),
+                            stop: hasStop, bubbles: bubbles});
+                    })()""")
+                    st = json.loads(state) if state else {}
+                    if st.get("path") != target:
+                        reason = "path=" + str(st.get("path"))[:60]
+                    elif not st.get("ready"):
+                        reason = "page-not-ready"
+                    elif st.get("stop"):
+                        reason = "still-generating"
+                    elif not st.get("bubbles"):
+                        reason = "no-messages"
+                    else:
+                        reason = ""
+                    if reason:
+                        last, stable = None, 0
+                        continue
+                    self._scroll_bottom()
+                    snap = (st.get("bubbles"), sum(1 for a in self.attachments() if _is_video_att(a)))
+                    reason = "no-video-in-history" if not snap[1] else "settling"
+                    stable = stable + 1 if snap == last else 0
+                    last = snap
+                    if stable >= 3 and snap[1] > 0:
+                        self._wait_ws_ready(self.page, timeout=12.0)
+                        if attempt == 2:
+                            log.info("会话 %s 第二次打开成功", thread_id)
+                        return True
+            except Exception as exc:  # noqa: BLE001
+                reason = "error: " + str(exc)[:120]
+            if time.time() >= t_end:
+                break
+            log.info("会话 %s 第一次打开未就绪（%s），重新加载再试", thread_id, reason)
+        log.warning("打开会话 %s 失败（%.0f 秒）：%s", thread_id, total, reason)
         return False
 
     def ensure_page(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
