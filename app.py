@@ -45,7 +45,8 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
 from pydantic import BaseModel, Field
 
 from config import CFG
-from engine import ESSENTIAL_COOKIES, MuseAuthError, MuseEngine, MuseGenerationError, valid_thread_id
+from engine import (ESSENTIAL_COOKIES, MuseAuthError, MuseEngine, MuseGenerationError, MusePendingInThread,
+                    valid_thread_id)
 from store import Store, account_expiry, min_expiry
 
 import sys
@@ -967,6 +968,11 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 store.mark(cur_acc["id"], True, "")
                 _sync_cookies(cur_acc["id"])
                 return res, cur_acc["id"]
+            except MusePendingInThread as exc:
+                # 提示词已在该会话发出：不换号重试（那会在别处再生成一次），由调用方 collect。
+                store.mark(cur_acc["id"], True, "")
+                exc.account = cur_acc["id"]
+                raise
             except MuseAuthError as exc:
                 last_exc = exc
                 store.mark(cur_acc["id"], False, str(exc))
@@ -1250,7 +1256,92 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
                                       "bytes": res["size"], "kind": res["kind"]})
         except Exception as exc:  # noqa: BLE001
             store.update_task(task["id"], status="failed",
-                              elapsed=round(time.time() - timing["t0"], 1), error=str(exc))
+                              elapsed=round(time.time() - timing["t0"], 1), error=str(exc),
+                              **_pending_fields(exc))
+
+    threading.Thread(target=worker, daemon=True).start()
+    return {"id": task["id"], "task_id": task["id"], "object": "video.task", "status": "queued",
+            "progress": 10, "created_at": task["created_at"]}
+
+
+def _pending_fields(exc) -> dict:
+    """A prompt that was sent but whose result was not seen: the caller collects from this thread later."""
+    if isinstance(exc, MusePendingInThread) and exc.thread:
+        return {"error_code": MusePendingInThread.error_code, "thread": exc.thread,
+                "account": getattr(exc, "account", None)}
+    return {}
+
+
+class CollectRequest(BaseModel):
+    # The account that owns the thread (the "account" of the pending task).
+    account: str
+    expect: str = "video"
+    timeout: int | None = None
+
+
+def _run_collect(thread_id: str, account_id: str, expect: str, timeout: int) -> tuple[dict, str]:
+    """Reads the result after the last user message of an existing thread, on the account that owns it."""
+    if not GEN_LOCK.acquire(timeout=max(1, timeout)):
+        raise MusePendingInThread("等待浏览器队列超时", thread=thread_id)
+    try:
+        try:
+            acc = ACCOUNT_POOL.acquire(account_id=account_id, timeout=max(1, timeout))
+        except MuseAuthError as exc:
+            raise MuseAuthError(f"会话所属账号不可用: {exc}") from None
+        except MuseGenerationError:
+            raise MusePendingInThread("会话所属账号繁忙", thread=thread_id) from None
+        try:
+            refreshed = _renew_and_persist(acc["id"], wake_vm=True, force=False)
+            if refreshed:
+                acc = refreshed
+            engine.start()
+            res = engine.collect(acc["cookies"], thread_id, expect=expect, timeout=min(timeout, 15),
+                                 expires=acc.get("cookies_exp"), account_id=acc["id"])
+            _sync_cookies(acc["id"])
+            return res, acc["id"]
+        except MuseAuthError as exc:
+            store.mark(acc["id"], False, str(exc))
+            engine.close_current_page()
+            raise
+        finally:
+            ACCOUNT_POOL.release(acc["id"])
+            engine.close_current_page()
+    finally:
+        GEN_LOCK.release()
+
+
+@app.post("/v1/threads/{thread_id}/collect")
+async def collect_thread(thread_id: str, req: CollectRequest, _=Depends(auth)):
+    """Async task that fetches the clip Muse made after the last user message of a thread (after a generate task
+    failed with error_code "pending_in_thread"). Poll it at /v1/videos/{task_id}. A failed collect carries
+    error_code "pending_in_thread" (try again later), "account_unavailable" or none (Muse answered with text only)."""
+    if not valid_thread_id(thread_id):
+        raise HTTPException(400, "thread_id 无效")
+    if req.expect not in ("video", "image"):
+        raise HTTPException(400, "expect 无效")
+    timeout = int(req.timeout or 120)
+    task = store.create_task(req.expect, f"collect {thread_id}")
+    store.update_task(task["id"], progress=10, thread=thread_id, account=req.account)
+
+    def worker():
+        t0 = time.time()
+        try:
+            res, acc_id = _run_collect(thread_id, req.account, req.expect, timeout)
+            vurl = media_url(res["filename"])
+            store.update_task(task["id"], status="completed", progress=100, account=acc_id, thread=thread_id,
+                              thread_continued=True, elapsed=round(time.time() - t0, 1), url=vurl,
+                              video={"url": vurl},
+                              result={"url": vurl, "filename": res["filename"], "bytes": res["size"],
+                                      "kind": res["kind"]})
+        except MuseAuthError as exc:
+            store.update_task(task["id"], status="failed", elapsed=round(time.time() - t0, 1), error=str(exc),
+                              error_code="account_unavailable")
+        except Exception as exc:  # noqa: BLE001
+            fields = _pending_fields(exc)
+            if fields:
+                fields["account"] = req.account
+            store.update_task(task["id"], status="failed", elapsed=round(time.time() - t0, 1), error=str(exc),
+                              **fields)
 
     threading.Thread(target=worker, daemon=True).start()
     return {"id": task["id"], "task_id": task["id"], "object": "video.task", "status": "queued",

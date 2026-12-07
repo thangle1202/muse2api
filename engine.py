@@ -52,6 +52,17 @@ class MuseGenerationError(RuntimeError):
     pass
 
 
+class MusePendingInThread(MuseGenerationError):
+    """等待超时，但提示词已在某个会话里发出：Muse 可能仍在生成或已生成而未被识别。
+    调用方不要在同一会话重发，而是稍后用 collect 到该会话里取结果（videoaiaff 实测 2026-12-07：
+    第 4 段视频两次都已生成，但按附件数计数的判断没看到）。"""
+    error_code = "pending_in_thread"
+
+    def __init__(self, message: str, thread: str | None = None):
+        super().__init__(message)
+        self.thread = thread
+
+
 class MuseEngine:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -671,6 +682,9 @@ class MuseEngine:
     _ATT_JS = (
         "(function(){"
         "var list = []; var seen = new Set();"
+        "var users = document.querySelectorAll('[class*=chat-user-bubble]');"
+        "var lastUser = users.length ? users[users.length-1] : null;"
+        "var lastUserFresh = !!(lastUser && !lastUser.closest('[data-m2a-sent]') && !lastUser.hasAttribute('data-m2a-sent'));"
         "function addEl(el, tid){"
         "  if(!el || seen.has(el)) return;"
         "  seen.add(el);"
@@ -690,7 +704,9 @@ class MuseEngine:
         "      vSrc: v ? (v.currentSrc || v.src || '') : '',"
         "      iSrc: img ? (img.currentSrc || img.src || '') : '',"
         "      w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,"
-        "      h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0"
+        "      h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0,"
+        "      afterUser: lastUser ? !!(lastUser.compareDocumentPosition(el) & 4) : true,"
+        "      userFresh: lastUserFresh"
         "    });"
         "  }"
         "}"
@@ -831,7 +847,11 @@ class MuseEngine:
     def _wait_attachment(self, baseline_src: str, timeout: int, expect: str,
                          on_progress=None, base_agent_cnt: int = 0,
                          base_att_cnt: int = 0, stop_event=None, baseline_sources=None,
-                         min_matching: int = 0) -> dict | None:
+                         min_matching: int = 0, after_last_user: bool = False,
+                         require_fresh_user: bool = False) -> dict | None:
+        # after_last_user：只认最后一条用户消息之后（即 Muse 对它的回复里）的附件，不靠附件计数。
+        # Muse 会把长会话里较早的消息卸载出 DOM，计数因此可能永远不增加（实测第 4 段卡死）。
+        # require_fresh_user：最后一条用户消息必须是本次发出的（发送前已有的用户气泡都打了 data-m2a-sent）。
         baseline_sources = set(baseline_sources or ()) | {baseline_src}
         deadline = time.time() + timeout
         t_start = time.time()
@@ -865,8 +885,30 @@ class MuseEngine:
                 if is_match:
                     matching_atts.append(a)
 
+            if after_last_user:
+                fresh = [a for a in matching_atts if a.get("afterUser")
+                         and (not require_fresh_user or a.get("userFresh"))]
+                # 同一回复里若出现多个（Muse 重做了一次），取最早的那个。
+                att = fresh[0] if fresh else None
+                if att:
+                    check_src = (att.get("vSrc") or "") if expect == "video" else (att.get("src") or "")
+                    if expect == "video" and not check_src and (att.get("src") or "").endswith((".mp4", ".webm", ".mov")):
+                        check_src = att.get("src")
+                    if check_src:
+                        if (att.get("w") or 0) > 0 and (att.get("h") or 0) > 0:
+                            return att
+                        if check_src == stable_src:
+                            stable_n += 1
+                        else:
+                            stable_src, stable_n = check_src, 0
+                        if stable_n >= 1:
+                            return att
+                att = None
             # 接续会话时页面里已有旧视频：只有附件数真正增加才算出了新成品（旧视频换签名 URL 不算）。
-            att = matching_atts[-1] if len(matching_atts) >= max(1, min_matching) else None
+            elif len(matching_atts) >= max(1, min_matching):
+                att = matching_atts[-1]
+            else:
+                att = None
             if att:
                 src = att.get("src") or ""
                 v_src = att.get("vSrc") or ""
@@ -1314,19 +1356,75 @@ class MuseEngine:
         if continued:
             pick = _is_video_att if expect == "video" else (lambda a: not _is_video_att(a))
             min_matching = sum(1 for a in atts_before if pick(a)) + 1
+        positional = expect == "video"
+        if positional:
+            self._mark_sent_user_bubbles()
         if self._send(prompt) not in ("clicked", "enter-sent"):
             raise MuseGenerationError("提示词发送未确认，已停止生成")
         att = self._wait_attachment(
             baseline_src, timeout, expect, on_progress=on_progress,
             base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),
             stop_event=stop_event, baseline_sources=baseline_sources,
-            min_matching=min_matching
+            min_matching=min_matching, after_last_user=positional, require_fresh_user=positional
         )
         thread_info = {"thread": self.current_thread_id(), "continued": continued}
         if not att:
             self._debug_dump("no-attachment")
+            if positional and thread_info["thread"]:
+                # 提示词已发出：结果可能仍会出现在该会话里，交给调用方用 collect 去取，不在此会话重发。
+                raise MusePendingInThread("等待生成超时，结果可能仍在会话中", thread=thread_info["thread"])
             raise MuseGenerationError("等待生成超时，未出现新的生成结果")
+        return self._save_attachment(att, expect, thread_info)
 
+    _MARK_SENT_JS = ("(function(){var n=0;document.querySelectorAll('[class*=chat-user-bubble]')"
+                     ".forEach(function(b){b.setAttribute('data-m2a-sent','1');n++;});return n;})()")
+
+    def _mark_sent_user_bubbles(self):
+        """发送前给已有的用户气泡打标记，之后最后一个未标记的用户气泡就是本次发出的消息。"""
+        try:
+            self.page.js(self._MARK_SENT_JS)
+        except Exception:  # noqa: BLE001
+            pass
+
+    _REPLY_STATE_JS = """(function(){
+        var users = document.querySelectorAll('[class*=chat-user-bubble]');
+        var lastUser = users.length ? users[users.length-1] : null;
+        var agents = [].slice.call(document.querySelectorAll('div[class*="hatch-agent-bubble-bg"]'))
+            .filter(function(b){ return !lastUser || (lastUser.compareDocumentPosition(b) & 4); });
+        var txt = agents.map(function(b){ return (b.innerText||'').trim(); }).filter(Boolean).join('\n');
+        var stop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
+            || document.querySelector('button[aria-label*="Stop" i]')
+            || document.querySelector('button[aria-label*="停止"]'));
+        return JSON.stringify({user: !!lastUser, replies: agents.length, txt: txt.slice(-300), stop: stop});
+    })()"""
+
+    # 补取只短暂占用浏览器：打开会话最多 25 秒、等成品最多 timeout 秒；没有就交给调用方稍后再来。
+    COLLECT_OPEN_TIMEOUT = 25.0
+
+    def collect(self, cookies: dict, thread_id: str, expect: str = "video", timeout: int = 15,
+                expires: dict | None = None, account_id: str | None = None) -> dict:
+        """到已有会话里取最后一条用户消息之后的成品（generate 超时后补取）。
+        取到返回与 generate 相同的结果；Muse 仍在生成或尚无结果时抛 MusePendingInThread；
+        Muse 已用纯文字答完而无成品时抛 MuseGenerationError（仅返回文本）。"""
+        if not valid_thread_id(thread_id):
+            raise MuseGenerationError("会话 ID 无效")
+        self.ensure_page(cookies, expires, account_id=account_id)
+        if not self.open_thread(thread_id, timeout=self.COLLECT_OPEN_TIMEOUT):
+            # 打不开多为仍在生成（Stop 按钮）或历史尚未加载；留给下一次 collect。
+            raise MusePendingInThread("会话暂不可读取（可能仍在生成）", thread=thread_id)
+        att = self._wait_attachment("", max(5, int(timeout)), expect, after_last_user=True)
+        thread_info = {"thread": thread_id, "continued": True}
+        if att:
+            return self._save_attachment(att, expect, thread_info)
+        try:
+            st = json.loads(self.page.js(self._REPLY_STATE_JS) or "{}")
+        except Exception:  # noqa: BLE001
+            st = {}
+        if st.get("replies") and st.get("txt") and not st.get("stop"):
+            raise MuseGenerationError(f"模型未生成媒体，仅返回文本: {st.get('txt', '')[:120]}")
+        raise MusePendingInThread("会话中暂无新的生成结果", thread=thread_id)
+
+    def _save_attachment(self, att: dict, expect: str, thread_info: dict) -> dict:
         os.makedirs(self.cfg.media_dir, exist_ok=True)
         data = mime = url = None
         selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""
