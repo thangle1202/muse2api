@@ -52,6 +52,26 @@ class MuseGenerationError(RuntimeError):
     pass
 
 
+class MuseQuotaExhausted(MuseGenerationError):
+    """The account's video limit is used up: Muse answered in chat (e.g. "your daily video limit for the last 24
+    hours has been reached" / "đã hết lượt tạo video trong 24 giờ qua") instead of making the clip. Not a refusal of
+    the prompt: the caller rests this account for video and uses another one (videoaiaff 2026-12-09)."""
+    error_code = "quota_exhausted"
+
+
+# Checked against Muse's own reply only (never the sidebar, which may hold earlier chats with these words).
+QUOTA_REPLY = re.compile(
+    r"daily (?:video )?limit|video (?:generation )?limit|(?:usage|generation) limit"
+    r"|limit (?:for (?:the last 24 hours|today) )?(?:has been |was |is )?reached|reached (?:your|the) (?:daily |video )*limit"
+    r"|hết lượt|giới hạn (?:tạo video )?(?:trong ngày|hằng ngày|hàng ngày|24 giờ)"
+    r"|额度已用完|次数已用完|额度不足|今日.{0,6}上限|每日.{0,6}上限|已达.{0,4}上限",
+    re.I)
+
+
+def is_quota_reply(text: str | None) -> bool:
+    return bool(text) and bool(QUOTA_REPLY.search(text))
+
+
 class MusePendingInThread(MuseGenerationError):
     """等待超时，但提示词已在某个会话里发出：Muse 可能仍在生成或已生成而未被识别。
     调用方不要在同一会话重发，而是稍后用 collect 到该会话里取结果（videoaiaff 实测 2026-12-07：
@@ -998,6 +1018,8 @@ class MuseEngine:
                     else:
                         last_txt, txt_stable = cur_txt, 0
                     if txt_stable >= 15 and elapsed > 8.0:
+                        if is_quota_reply(cur_txt):
+                            raise MuseQuotaExhausted(f"账号视频额度已用完: {cur_txt[:120]}")
                         raise MuseGenerationError(f"模型未生成媒体，仅返回文本: {cur_txt[:120]}")
                 else:
                     txt_stable = 0
@@ -1498,6 +1520,8 @@ class MuseEngine:
         except Exception:  # noqa: BLE001
             st = {}
         if st.get("replies") and st.get("txt") and not st.get("stop"):
+            if is_quota_reply(st.get("txt")):
+                raise MuseQuotaExhausted(f"账号视频额度已用完: {st.get('txt', '')[:120]}")
             raise MuseGenerationError(f"模型未生成媒体，仅返回文本: {st.get('txt', '')[:120]}")
         raise MusePendingInThread("会话中暂无新的生成结果", thread=thread_id)
 

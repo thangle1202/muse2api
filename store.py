@@ -214,6 +214,20 @@ class Store:
                     a["checked_at"] = int(time.time())
             _write(self.cfg.accounts_file, self.accounts)
 
+    def rest_video(self, aid: str, seconds: int, note: str = ""):
+        """Skip this account for video until its limit has had time to renew (Muse said the video limit is used up)."""
+        with _LOCK:
+            for a in self.accounts:
+                if a["id"] == aid:
+                    a["video_rest_until"] = int(time.time() + max(60, int(seconds)))
+                    if note:
+                        a["note"] = note[:300]
+            _write(self.cfg.accounts_file, self.accounts)
+
+    def video_resting_ids(self, now: float | None = None) -> set[str]:
+        now = time.time() if now is None else now
+        return {a["id"] for a in self.accounts if (a.get("video_rest_until") or 0) > now}
+
     def get_account(self, aid: str) -> dict | None:
         for a in self.accounts:
             if a["id"] == aid:

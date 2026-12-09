@@ -46,6 +46,7 @@ from pydantic import BaseModel, Field
 
 from config import CFG
 from engine import (ESSENTIAL_COOKIES, MuseAuthError, MuseEngine, MuseGenerationError, MusePendingInThread,
+                    MuseQuotaExhausted,
                     valid_thread_id)
 from store import Store, account_expiry, min_expiry
 
@@ -130,7 +131,7 @@ class AccountPoolManager:
 
     def acquire(self, account_id: str | None = None, preferred_id: str | None = None,
                 rotate: bool = True, force_rotate: bool = False,
-                timeout: float = 60.0, avoid_ids=None) -> dict:
+                timeout: float = 60.0, avoid_ids=None, kind: str | None = None) -> dict:
         # avoid_ids: accounts to skip while any other enabled account exists (e.g. one that just returned a
         # weak clip); with no other enabled account they are used anyway.
         avoid = set(avoid_ids or [])
@@ -141,15 +142,22 @@ class AccountPoolManager:
                 if remaining <= 0:
                     raise MuseGenerationError("等待空闲账号超时，当前所有账号均处于繁忙中")
 
+                # Video: accounts whose video limit is used up rest (store.rest_video); with none left, fail at once.
+                resting = self.store.video_resting_ids() if kind == "video" else set()
                 if account_id:
                     acc = self.store.get_account(account_id)
                     if not acc or not acc.get("enabled", True):
                         raise MuseAuthError(f"指定账号 {account_id} 不存在或已禁用")
+                    if account_id in resting:
+                        raise MuseQuotaExhausted(f"账号 {account_id} 的视频额度已用完，休息中")
                     if account_id not in self.busy_accounts:
                         self.busy_accounts.add(account_id)
                         return acc
                 else:
-                    blocked = set(self.busy_accounts)
+                    usable = [a for a in self.store.accounts if a.get("enabled", True) and a.get("cookies")]
+                    if usable and all(a["id"] in resting for a in usable):
+                        raise MuseQuotaExhausted("所有账号的视频额度都已用完，请稍后再试")
+                    blocked = set(self.busy_accounts) | resting
                     if avoid and any(a.get("enabled", True) and a.get("cookies") and a["id"] not in avoid
                                      for a in self.store.accounts):
                         blocked |= avoid
@@ -901,9 +909,17 @@ def _is_text_only_refusal(exc) -> bool:
 
 
 THREAD_WAIT = int(os.environ.get("MUSE2API_THREAD_WAIT", "120") or 120)
+# How long an account whose video limit is used up is skipped for video (Muse counts a rolling 24 hours).
+QUOTA_REST = int(os.environ.get("MUSE2API_QUOTA_REST", "10800") or 10800)
 
 
-def _acquire_thread_account(continue_thread, remaining_wait: int, avoid_ids=None):
+def _rest_for_quota(aid: str | None, exc) -> None:
+    if aid:
+        store.rest_video(aid, QUOTA_REST, f"视频额度已用完: {str(exc)[:80]}")
+        log.warning("账号 %s 的视频额度已用完，%s 秒内不再用于视频", aid, QUOTA_REST)
+
+
+def _acquire_thread_account(continue_thread, remaining_wait: int, avoid_ids=None, kind: str | None = None):
     """(account, thread_id) for continuing an earlier thread, or (None, None) to use a new chat on any account."""
     if not continue_thread:
         return None, None
@@ -912,7 +928,7 @@ def _acquire_thread_account(continue_thread, remaining_wait: int, avoid_ids=None
         return None, None
     wait = max(1, min(int(remaining_wait), THREAD_WAIT))
     try:
-        return ACCOUNT_POOL.acquire(account_id=thread_account, timeout=wait), thread_id
+        return ACCOUNT_POOL.acquire(account_id=thread_account, timeout=wait, kind=kind), thread_id
     except (MuseGenerationError, MuseAuthError) as exc:
         log.info("会话 %s 的账号 %s 不可用（%s），改用新会话", thread_id, thread_account, exc)
         return None, None
@@ -923,11 +939,11 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     reference_image: str | None = None, deadline=None, avoid_ids=None,
                     continue_thread=None) -> tuple[dict, str | None]:
     remaining_wait = int(deadline - time.monotonic()) if deadline is not None else timeout
-    acc, thread_id = _acquire_thread_account(continue_thread, remaining_wait, avoid_ids)
+    acc, thread_id = _acquire_thread_account(continue_thread, remaining_wait, avoid_ids, kind=kind)
     if acc is None:
         acc = ACCOUNT_POOL.acquire(account_id=account_id,
                                    preferred_id=getattr(engine, "current_acc_id", None),
-                                   timeout=max(1, remaining_wait), avoid_ids=avoid_ids)
+                                   timeout=max(1, remaining_wait), avoid_ids=avoid_ids, kind=kind)
     cur_acc = acc
     last_exc = None
     try:
@@ -945,7 +961,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 rem = int(deadline - time.monotonic()) if deadline is not None else timeout
                 if rem <= 0:
                     break
-                alt = ACCOUNT_POOL.acquire(rotate=True, force_rotate=True, timeout=rem, avoid_ids=avoid_ids)
+                alt = ACCOUNT_POOL.acquire(rotate=True, force_rotate=True, timeout=rem, avoid_ids=avoid_ids, kind=kind)
                 if not alt or (old_id and alt["id"] == old_id):
                     if alt:
                         cur_acc = alt
@@ -977,6 +993,15 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 last_exc = exc
                 store.mark(cur_acc["id"], False, str(exc))
                 engine.close_current_page()
+            except MuseQuotaExhausted as exc:
+                # Not a refusal of the prompt: rest this account for video and make the clip on another one.
+                last_exc = exc
+                if kind == "video":
+                    _rest_for_quota(cur_acc["id"], exc)
+                try:
+                    engine.reset_thread()
+                except Exception:
+                    pass
             except MuseGenerationError as exc:
                 last_exc = exc
                 store.mark(cur_acc["id"], True, f"任务异常: {str(exc)[:60]}")
@@ -1266,6 +1291,8 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
 
 def _pending_fields(exc) -> dict:
     """A prompt that was sent but whose result was not seen: the caller collects from this thread later."""
+    if isinstance(exc, MuseQuotaExhausted):
+        return {"error_code": MuseQuotaExhausted.error_code}
     if isinstance(exc, MusePendingInThread) and exc.thread:
         return {"error_code": MusePendingInThread.error_code, "thread": exc.thread,
                 "account": getattr(exc, "account", None)}
@@ -1302,6 +1329,10 @@ def _run_collect(thread_id: str, account_id: str, expect: str, timeout: int) -> 
         except MuseAuthError as exc:
             store.mark(acc["id"], False, str(exc))
             engine.close_current_page()
+            raise
+        except MuseQuotaExhausted as exc:
+            if expect == "video":
+                _rest_for_quota(acc["id"], exc)
             raise
         finally:
             ACCOUNT_POOL.release(acc["id"])
