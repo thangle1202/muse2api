@@ -37,6 +37,12 @@ def valid_thread_id(value) -> bool:
 def _is_video_att(a: dict) -> bool:
     return bool(a.get("hasVideo")) or bool(a.get("vSrc")) or (a.get("src") or "").endswith(_VIDEO_EXTS)
 
+def _is_video_slot(a: dict) -> bool:
+    """Muse 的视频块（data-testid 含 video）：<video> 可能还没挂上，此时只有封面静帧。
+    只用于「历史里有视频」的判断，绝不当作成品（成品仍须 _is_video_att）。"""
+    return "video" in (a.get("tid") or "").lower()
+
+
 ATT_SEL = '[data-testid^="hatch-chat-attachment-presentation-"]'
 
 # 决定账号生死的核心 cookie（缺失或过期 = 会话失效）
@@ -514,7 +520,7 @@ class MuseEngine:
                     # 3 分钟以上仍显示 Stop，等它没有意义。记下 Stop 是否还在，发送失败时好退回新会话。
                     self._thread_stop_shown = bool(st.get("stop"))
                     self._scroll_bottom()
-                    snap = (st.get("bubbles"), sum(1 for a in self.attachments() if _is_video_att(a)))
+                    snap = (st.get("bubbles"), sum(1 for a in self.attachments() if _is_video_att(a) or _is_video_slot(a)))
                     reason = "no-video-in-history" if not snap[1] else "settling"
                     stable = stable + 1 if snap == last else 0
                     last = snap
@@ -764,9 +770,48 @@ class MuseEngine:
         "  var s = m.currentSrc || m.src || '';"
         "  if(s && !s.includes('avatar') && !s.includes('emoji')) addEl(m.parentElement || m, 'agent-media');"
         "});"
+        "document.querySelectorAll('[role=\"dialog\"] video').forEach(function(v){"
+        "  var s = v.currentSrc || v.src || '';"
+        "  if(!s || seen.has(s)) return;"
+        "  seen.add(s);"
+        "  list.push({tid:'dialog-video', hasVideo:true, hasImg:false, src:s, vSrc:s, iSrc:'',"
+        "    w:v.videoWidth||0, h:v.videoHeight||0, afterUser:true, userFresh:true});"
+        "});"
         "return JSON.stringify(list);"
         "})()"
     )
+
+    # 视频块只有封面、<video> 迟迟不挂上时（实测 2026-12-11：封面是 blob 图，点开才出现播放器），
+    # 点开最新一条视频块，让 Muse 把真正的视频放进弹窗；弹窗里的 <video> 由 _ATT_JS 当作成品。
+    _MOUNT_JS = (
+        "(async function(){"
+        "if(document.querySelector('[role=\"dialog\"] video')) return 'open';"
+        "var slots=document.querySelectorAll('[data-testid=\"hatch-chat-attachment-presentation-video\"]');"
+        "var a=slots.length?slots[slots.length-1]:null; if(!a) return 'none';"
+        "if(a.querySelector('video')) return 'mounted';"
+        "a.scrollIntoView({block:'center'});"
+        "await new Promise(function(r){setTimeout(r,600);});"
+        "var m=a.querySelector('[data-hatch-thread-media]')||a; m.click();"
+        "for(var i=0;i<16;i++){await new Promise(function(r){setTimeout(r,250);});"
+        "var v=document.querySelector('[role=\"dialog\"] video'); if(v&&(v.currentSrc||v.src)) return 'opened';}"
+        "return 'timeout';})()"
+    )
+
+    def close_dialogs(self) -> None:
+        try:
+            self.page.js("(function(){var d=document.querySelector('[role=\"dialog\"]');"
+                         "if(d){var b=d.querySelector('button[aria-label*=\"close\" i], button'); if(b) b.click();}})()")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def mount_video(self) -> str:
+        """none / mounted / open / opened / timeout / error。只点开，不发送、不删除任何内容。"""
+        try:
+            r = self.page.js(self._MOUNT_JS)
+            return str(r or "none")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("点开视频块失败：%s", str(exc)[:120])
+            return "error"
 
     def attachments(self) -> list[dict]:
         try:
@@ -905,6 +950,7 @@ class MuseEngine:
         deadline = time.time() + timeout
         t_start = time.time()
         stable_src, stable_n = "", 0
+        last_mount = 0.0
         last_txt, txt_stable = "", 0
         while time.time() < deadline:
             if stop_event is not None and stop_event.is_set():
@@ -912,6 +958,13 @@ class MuseEngine:
             time.sleep(0.6)
             self._scroll_bottom()
             atts = self.attachments()
+            if (expect == "video" and time.time() - last_mount >= 6.0
+                    and not any(_is_video_att(a) for a in atts) and any(_is_video_slot(a) for a in atts)):
+                last_mount = time.time()
+                mounted = self.mount_video()
+                log.info("视频块未挂上 <video>，已尝试点开：%s", mounted)
+                if mounted in ("opened", "open"):
+                    atts = self.attachments()
             # 严格按期望类型挑选附件，绝不接受跨模态兜底（如将视频请求降级为图片封面）
             matching_atts = []
             for a in atts:
@@ -1514,7 +1567,11 @@ class MuseEngine:
         att = self._wait_attachment("", max(5, int(timeout)), expect, after_last_user=True)
         thread_info = {"thread": thread_id, "continued": True}
         if att:
-            return self._save_attachment(att, expect, thread_info)
+            try:
+                return self._save_attachment(att, expect, thread_info)
+            finally:
+                if att.get("tid") == "dialog-video":
+                    self.close_dialogs()
         try:
             st = json.loads(self.page.js(self._REPLY_STATE_JS) or "{}")
         except Exception:  # noqa: BLE001
