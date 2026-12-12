@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import mimetypes
 import urllib.request
 import json
@@ -36,6 +37,18 @@ def valid_thread_id(value) -> bool:
 
 def _is_video_att(a: dict) -> bool:
     return bool(a.get("hasVideo")) or bool(a.get("vSrc")) or (a.get("src") or "").endswith(_VIDEO_EXTS)
+
+def _file_digest(path) -> str | None:
+    """SHA-256 of a saved result, or None when it cannot be read."""
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except (OSError, TypeError):
+        return None
+
 
 def _is_video_slot(a: dict) -> bool:
     """Muse 的视频块（data-testid 含 video）：<video> 可能还没挂上，此时只有封面静帧。
@@ -740,6 +753,9 @@ class MuseEngine:
         "var users = document.querySelectorAll('[class*=chat-user-bubble]');"
         "var lastUser = users.length ? users[users.length-1] : null;"
         "var lastUserFresh = !!(lastUser && !lastUser.closest('[data-m2a-sent]') && !lastUser.hasAttribute('data-m2a-sent'));"
+        # agentAfter：最后一条用户消息之后的 Muse 回复气泡数。0 表示 Muse 还没回复本次消息，此时页面上的任何视频都不是本次成品。
+        "var agentAfter = [].slice.call(document.querySelectorAll('div[class*=\"hatch-agent-bubble-bg\"]'))"
+        "  .filter(function(b){ return !lastUser || (lastUser.compareDocumentPosition(b) & 4); }).length;"
         "function addEl(el, tid){"
         "  if(!el || seen.has(el)) return;"
         "  seen.add(el);"
@@ -761,7 +777,8 @@ class MuseEngine:
         "      w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,"
         "      h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0,"
         "      afterUser: lastUser ? !!(lastUser.compareDocumentPosition(el) & 4) : true,"
-        "      userFresh: lastUserFresh"
+        "      userFresh: lastUserFresh,"
+        "      agentAfter: agentAfter"
         "    });"
         "  }"
         "}"
@@ -775,7 +792,7 @@ class MuseEngine:
         "  if(!s || seen.has(s)) return;"
         "  seen.add(s);"
         "  list.push({tid:'dialog-video', hasVideo:true, hasImg:false, src:s, vSrc:s, iSrc:'',"
-        "    w:v.videoWidth||0, h:v.videoHeight||0, afterUser:true, userFresh:true});"
+        "    w:v.videoWidth||0, h:v.videoHeight||0, afterUser:true, userFresh:lastUserFresh, agentAfter:agentAfter});"
         "});"
         "return JSON.stringify(list);"
         "})()"
@@ -788,6 +805,9 @@ class MuseEngine:
         "if(document.querySelector('[role=\"dialog\"] video')) return 'open';"
         "var slots=document.querySelectorAll('[data-testid=\"hatch-chat-attachment-presentation-video\"]');"
         "var a=slots.length?slots[slots.length-1]:null; if(!a) return 'none';"
+        # 只点开最后一条用户消息之后（Muse 对本次消息的回复里）的视频块：接续会话里，上一段的视频块绝不能被当成本次成品点开。
+        "var us=document.querySelectorAll('[class*=chat-user-bubble]'); var lu=us.length?us[us.length-1]:null;"
+        "if(lu && !(lu.compareDocumentPosition(a) & 4)) return 'none';"
         "if(a.querySelector('video')) return 'mounted';"
         "a.scrollIntoView({block:'center'});"
         "await new Promise(function(r){setTimeout(r,600);});"
@@ -988,8 +1008,11 @@ class MuseEngine:
                     matching_atts.append(a)
 
             if after_last_user:
+                # 发送后（require_fresh_user）还须 Muse 已回复本次消息（agentAfter>0），且不是发送前页面上已有的媒体
+                # （videoaiaff 2026-12-12：接续会话里第 2 段在 Muse 尚未回复时就取走了第 1 段的视频，两段一模一样）。
                 fresh = [a for a in matching_atts if a.get("afterUser")
-                         and (not require_fresh_user or a.get("userFresh"))]
+                         and (not require_fresh_user or (a.get("userFresh") and (a.get("agentAfter") is None or a.get("agentAfter") > 0)))
+                         and not ({a.get("src"), a.get("vSrc")} & (baseline_sources - {""}))]
                 # 同一回复里若出现多个（Muse 重做了一次），取最早的那个。
                 att = fresh[0] if fresh else None
                 if att:
@@ -1477,20 +1500,36 @@ class MuseEngine:
                 self._scroll_bottom()
                 continue
             raise MuseGenerationError("提示词发送未确认，已停止生成")
-        att = self._wait_attachment(
-            baseline_src, timeout, expect, on_progress=on_progress,
-            base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),
-            stop_event=stop_event, baseline_sources=baseline_sources,
-            min_matching=min_matching, after_last_user=positional, require_fresh_user=positional
-        )
-        thread_info = {"thread": self.current_thread_id(), "continued": continued}
-        if not att:
-            self._debug_dump("no-attachment")
-            if positional and thread_info["thread"]:
-                # 提示词已发出：结果可能仍会出现在该会话里，交给调用方用 collect 去取，不在此会话重发。
-                raise MusePendingInThread("等待生成超时，结果可能仍在会话中", thread=thread_info["thread"])
-            raise MuseGenerationError("等待生成超时，未出现新的生成结果")
-        saved = self._save_attachment(att, expect, thread_info)
+        # 接续会话：本会话里先前交付过的成品（按内容哈希）绝不再当作本次成品；取到重复的就丢弃，继续等到超时。
+        delivered = self._thread_results(thread_id) if continued else set()
+        deadline = time.time() + timeout
+        while True:
+            att = self._wait_attachment(
+                baseline_src, max(1, int(deadline - time.time())), expect, on_progress=on_progress,
+                base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),
+                stop_event=stop_event, baseline_sources=baseline_sources,
+                min_matching=min_matching, after_last_user=positional, require_fresh_user=positional
+            )
+            thread_info = {"thread": self.current_thread_id(), "continued": continued}
+            if not att:
+                self._debug_dump("no-attachment")
+                if positional and thread_info["thread"]:
+                    # 提示词已发出：结果可能仍会出现在该会话里，交给调用方用 collect 去取，不在此会话重发。
+                    raise MusePendingInThread("等待生成超时，结果可能仍在会话中", thread=thread_info["thread"])
+                raise MuseGenerationError("等待生成超时，未出现新的生成结果")
+            saved = self._save_attachment(att, expect, thread_info)
+            digest = _file_digest(saved.get("path"))
+            if not (digest and digest in delivered):
+                break
+            log.warning("会话 %s 取到的是先前已交付的成品（%s），丢弃并继续等待", thread_info["thread"], att.get("tid"))
+            self._discard_duplicate(saved, att, baseline_sources)
+            if time.time() >= deadline:
+                if positional and thread_info["thread"]:
+                    raise MusePendingInThread("会话中只有先前的成品，新成品尚未出现", thread=thread_info["thread"])
+                raise MuseGenerationError("等待生成超时，未出现新的生成结果")
+        self._remember_result(thread_info["thread"], digest)
+        if att.get("tid") == "dialog-video":
+            self.close_dialogs()  # 弹窗留着会让下一段（同一会话）又看到这一段的视频
         if positional:
             self._log_chat_state("after-result", thread_info["thread"])
         return saved
@@ -1568,10 +1607,17 @@ class MuseEngine:
         thread_info = {"thread": thread_id, "continued": True}
         if att:
             try:
-                return self._save_attachment(att, expect, thread_info)
+                saved = self._save_attachment(att, expect, thread_info)
             finally:
                 if att.get("tid") == "dialog-video":
                     self.close_dialogs()
+            digest = _file_digest(saved.get("path"))
+            if digest and digest in self._thread_results(thread_id):
+                log.warning("会话 %s 补取到的是先前已交付的成品，丢弃", thread_id)
+                self._discard_duplicate(saved, att, set())
+                raise MusePendingInThread("会话中只有先前的成品，新成品尚未出现", thread=thread_id)
+            self._remember_result(thread_id, digest)
+            return saved
         try:
             st = json.loads(self.page.js(self._REPLY_STATE_JS) or "{}")
         except Exception:  # noqa: BLE001
@@ -1581,6 +1627,57 @@ class MuseEngine:
                 raise MuseQuotaExhausted(f"账号视频额度已用完: {st.get('txt', '')[:120]}")
             raise MuseGenerationError(f"模型未生成媒体，仅返回文本: {st.get('txt', '')[:120]}")
         raise MusePendingInThread("会话中暂无新的生成结果", thread=thread_id)
+
+    # ---------------- 会话内已交付成品（videoaiaff 2026-12-12） ----------------
+    # 接续会话时页面里已有前几段的视频；即使选择逻辑出错，内容相同的文件也绝不能作为新的一段交付。
+    # 每个会话记下已交付成品的 SHA-256（data/thread-results.json，只保留最近的会话）。
+    _RESULTS_LOCK = threading.Lock()
+    _RESULTS_KEEP = 2000
+
+    def _results_path(self) -> str:
+        return os.path.join(self.cfg.data_dir, "thread-results.json")
+
+    def _load_results(self) -> dict:
+        try:
+            with open(self._results_path(), encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _thread_results(self, thread_id: str | None) -> set:
+        if not valid_thread_id(thread_id):
+            return set()
+        with self._RESULTS_LOCK:
+            return set(self._load_results().get(thread_id, {}).get("digests", []))
+
+    def _remember_result(self, thread_id: str | None, digest: str | None) -> None:
+        if not digest or not valid_thread_id(thread_id):
+            return
+        with self._RESULTS_LOCK:
+            data = self._load_results()
+            row = data.pop(thread_id, {})
+            digests = [d for d in row.get("digests", []) if d != digest][-49:] + [digest]
+            data[thread_id] = {"at": int(time.time()), "digests": digests}
+            if len(data) > self._RESULTS_KEEP:
+                data = dict(sorted(data.items(), key=lambda kv: kv[1].get("at", 0))[-self._RESULTS_KEEP:])
+            tmp = self._results_path() + ".tmp"
+            try:
+                os.makedirs(self.cfg.data_dir, exist_ok=True)
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+                os.replace(tmp, self._results_path())
+            except OSError as exc:
+                log.warning("记录会话成品失败：%s", exc)
+
+    def _discard_duplicate(self, saved: dict, att: dict, baseline_sources: set) -> None:
+        baseline_sources.update(v for v in (att.get("src"), att.get("vSrc")) if v)
+        try:
+            os.remove(saved.get("path") or "")
+        except OSError:
+            pass
+        if att.get("tid") == "dialog-video":
+            self.close_dialogs()
 
     def _save_attachment(self, att: dict, expect: str, thread_info: dict) -> dict:
         os.makedirs(self.cfg.media_dir, exist_ok=True)

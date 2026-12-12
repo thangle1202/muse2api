@@ -57,6 +57,13 @@ def dom_checks():
             # Right after sending, before Muse's reply bubble renders: the old clip 3 is not taken.
             page.js("document.body.insertAdjacentHTML('beforeend'," + repr(USER.format(t="part 4")) + ");")
             assert eng._wait_attachment("", 1, "video", after_last_user=True, require_fresh_user=True) is None
+            # videoaiaff 2026-12-12: an earlier clip's cover-only block is never clicked open as this clip, and a
+            # video after the sent message but before any Muse reply (no agent bubble yet) is not taken either.
+            page.js("document.body.insertAdjacentHTML('afterbegin','<div data-testid=\"hatch-chat-attachment-presentation-video\"><img src=\"blob:cover-1\"></div>');")
+            assert eng.mount_video() == "none"
+            page.js("document.body.insertAdjacentHTML('beforeend','<div data-testid=\"hatch-chat-attachment-presentation-video\" id=\"stray\"><video src=\"blob:old-3-again\"></video></div>');")
+            assert eng._wait_attachment("", 1, "video", after_last_user=True, require_fresh_user=True) is None
+            page.js("document.getElementById('stray').remove();document.body.firstElementChild.remove();")
             # Muse answers with clip 4 and unmounts clip 2: the count of videos stays the same (2).
             page.js("document.body.firstElementChild.remove();document.body.firstElementChild.remove();")
             page.js("document.body.insertAdjacentHTML('beforeend',"

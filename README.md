@@ -111,6 +111,7 @@ python tests/test_media_delete.py
 python tests/test_media_selection.py
 python tests/test_session_health.py
 python tests/test_thread_tracking.py
+python tests/test_duplicate_clip.py
 python tests/test_vm_wait.py engine.py --assert
 ```
 
