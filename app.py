@@ -49,6 +49,7 @@ from engine import (ESSENTIAL_COOKIES, MuseAuthError, MuseEngine, MuseGeneration
                     MuseQuotaExhausted,
                     valid_thread_id)
 from store import Store, account_expiry, min_expiry
+from egress import egress_ip
 
 import sys
 log = logging.getLogger("muse2api")
@@ -878,7 +879,8 @@ def _pos(v) -> bool:
 def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
-                    on_acquired=None, avoid_ids=None, continue_thread=None) -> tuple[dict, str | None]:
+                    on_acquired=None, avoid_ids=None, continue_thread=None,
+                    on_account=None) -> tuple[dict, str | None]:
     # Browser ownership covers account selection, retry and cleanup, not just generate().
     deadline = time.monotonic() + max(1, timeout)
     if not GEN_LOCK.acquire(timeout=max(1, timeout)):
@@ -891,7 +893,7 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                 pass
         return _run_generation_locked(prompt, kind, timeout, account_id,
                                       on_progress, reference_image, deadline=deadline, avoid_ids=avoid_ids,
-                                      continue_thread=continue_thread)
+                                      continue_thread=continue_thread, on_account=on_account)
     finally:
         GEN_LOCK.release()
 
@@ -937,7 +939,7 @@ def _acquire_thread_account(continue_thread, remaining_wait: int, avoid_ids=None
 def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None, deadline=None, avoid_ids=None,
-                    continue_thread=None) -> tuple[dict, str | None]:
+                    continue_thread=None, on_account=None) -> tuple[dict, str | None]:
     remaining_wait = int(deadline - time.monotonic()) if deadline is not None else timeout
     acc, thread_id = _acquire_thread_account(continue_thread, remaining_wait, avoid_ids, kind=kind)
     if acc is None:
@@ -969,6 +971,12 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 cur_acc = alt
                 log.info("【生图/视频自动切号】切换到备用账号 %s (%s) 重试...", cur_acc.get("label"), cur_acc["id"])
             try:
+                if on_account:
+                    # The app's admin shows which account (and bridge IP) is making a clip, also while it runs or fails.
+                    try:
+                        on_account(cur_acc["id"])
+                    except Exception:  # noqa: BLE001
+                        pass
                 refreshed = _renew_and_persist(cur_acc["id"], wake_vm=True, force=(attempt > 0))
                 if refreshed:
                     cur_acc = refreshed
@@ -1266,12 +1274,15 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
         try:
             def prog_cb(p):
                 store.update_task(task["id"], progress=p)
+            def _on_account(acc_id):
+                store.update_task(task["id"], account=acc_id, egress_ip=egress_ip())
             res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
                                           reference_image=ref_img, on_acquired=_on_acquired,
                                           avoid_ids=req.avoid_accounts,
-                                          continue_thread=(req.thread_id, req.thread_account) if req.thread_id else None)
+                                          continue_thread=(req.thread_id, req.thread_account) if req.thread_id else None,
+                                          on_account=_on_account)
             vurl = media_url(res["filename"])
-            store.update_task(task["id"], status="completed", progress=100, account=acc_id,
+            store.update_task(task["id"], status="completed", progress=100, account=acc_id, egress_ip=egress_ip(),
                               thread=res.get("thread"), thread_continued=bool(res.get("continued")),
                               elapsed=round(time.time() - timing["t0"], 1),
                               url=vurl,
@@ -1732,6 +1743,7 @@ def admin_status(_=Depends(auth)):
         "media_count": len(os.listdir(CFG.media_dir))
         if os.path.isdir(CFG.media_dir) else 0,
         "browser_running": bool(engine.proc and engine.proc.poll() is None),
+        "egress_ip": egress_ip(),
         "essential_cookies": list(ESSENTIAL_COOKIES),
         "base_url": f"{base}/v1" if base else "",
         "config": {"site": CFG.site_url, "cdp_port": CFG.cdp_port,
