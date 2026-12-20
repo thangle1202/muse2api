@@ -16,12 +16,16 @@ env_file=/etc/muse2api.env
 install -m 755 "$here/muse2api-update.sh" /usr/local/bin/muse2api-update
 install -m 644 "$here/muse2api-update.service" /etc/systemd/system/muse2api-update.service
 install -m 644 "$here/muse2api-update.timer" /etc/systemd/system/muse2api-update.timer
+# Keep a VPN container chosen earlier (VPN_CONTAINER, see README) when re-installing; VPN_CONTAINER=name in the
+# environment sets it, VPN_CONTAINER= (empty) removes it.
+vpn=${VPN_CONTAINER-$(sed -n 's/^VPN_CONTAINER=//p' /etc/muse2api-update.conf 2>/dev/null | tail -1)}
 cat > /etc/muse2api-update.conf <<CONF
 REPO_DIR=$repo
 REPO_USER=$owner
 BRANCH=main
 ENV_FILE=$env_file
 CONF
+[ -n "$vpn" ] && echo "VPN_CONTAINER=$vpn" >> /etc/muse2api-update.conf
 chmod 644 /etc/muse2api-update.conf
 
 if grep -q '^MUSE2API_CONCURRENCY=' "$env_file"; then sed -i "s/^MUSE2API_CONCURRENCY=.*/MUSE2API_CONCURRENCY=$ceiling/" "$env_file"; else echo "MUSE2API_CONCURRENCY=$ceiling" >> "$env_file"; fi

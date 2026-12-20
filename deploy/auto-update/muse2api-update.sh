@@ -71,7 +71,11 @@ PY
 
 run_container(){ # $1 = image tag
   "$DOCKER" rm -f "$CONTAINER" >/dev/null 2>&1 || true
-  "$DOCKER" run -d --name "$CONTAINER" --restart unless-stopped -p "127.0.0.1:$PORT:$PORT" \
+  # VPN_CONTAINER (e.g. vpn-ca, a gluetun container that publishes 127.0.0.1:$PORT) routes the bridge and its Chrome
+  # through that VPN; unset keeps the plain published port.
+  local net=(-p "127.0.0.1:$PORT:$PORT")
+  [ -n "${VPN_CONTAINER:-}" ] && net=(--network "container:$VPN_CONTAINER")
+  "$DOCKER" run -d --name "$CONTAINER" --restart unless-stopped "${net[@]}" \
     -v muse2api-data:/app/data --shm-size=1g --env-file "$ENV_FILE" "$1" >/dev/null
 }
 
