@@ -113,6 +113,7 @@ python tests/test_session_health.py
 python tests/test_thread_tracking.py
 python tests/test_duplicate_clip.py
 python tests/test_task_account_ip.py
+python tests/test_dockerfile_modules.py
 python tests/test_vm_wait.py engine.py --assert
 ```
 
