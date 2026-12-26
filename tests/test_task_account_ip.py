@@ -33,6 +33,7 @@ def _run(outcomes):
     try:
         with patch("store._write", lambda *a, **k: None), \
              patch.object(app.store, "mark", lambda *a, **k: None), \
+             patch.object(app, "_start_video_check"), \
              patch.object(app.engine, "start", return_value=None), \
              patch.object(app.engine, "generate", side_effect=fake_generate), \
              patch.object(app.engine, "reset_thread", return_value=None), \

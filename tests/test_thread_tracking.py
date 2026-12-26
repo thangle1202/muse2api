@@ -91,6 +91,34 @@ def dom_checks():
             assert snap["stop"] and snap["videosAfter"] == 1 and snap["repliesAfter"] == 2, snap
             assert "Searching memory for outfit notes" in snap["busy"], snap
             assert snap["lastReplies"][-1] == "Searching memory for outfit notes", snap
+            # Weekly limit (videoaiaff 2026-12-26): Muse's card counts even with a Stop button and an attached file,
+            # and only in the reply to the message just sent.
+            bubble = '<div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">{t}</div>'
+            card = "Muse: You\u2019ve reached your weekly video generation limit. Upgrade now to create more videos. Upgrade"
+            md = ('<div class="hatch-agent-bubble-bg">Plan<div data-testid="hatch-chat-attachment-presentation-file">'
+                  '<img src="blob:md"></div></div>')
+            stop = '<button data-testid="hatch-composer-stop-button" aria-label="Stop"></button>'
+
+            def show(html):
+                page.js("document.body.innerHTML=" + _json.dumps(html) + ";")
+
+            def outcome(**kw):
+                try:
+                    return eng._wait_attachment("", 12, "video", after_last_user=True, **kw)
+                except engine_mod.MuseQuotaExhausted as exc:
+                    return str(exc)
+            show(USER.format(t="part 1") + bubble.format(t="Generating part 1 now") + bubble.format(t=card) + md + stop)
+            assert "weekly video generation limit" in outcome(require_fresh_user=True)
+            eng._mark_sent_user_bubbles()
+            assert eng._quota_after_last_user(True) == "" and eng._quota_after_last_user() == card
+            # Plain words count only once Muse has stopped; a clip in the same reply is still taken.
+            prose = "The 7-day video limit has been reached"
+            show(USER.format(t="part 1") + bubble.format(t=prose) + stop)
+            assert eng._quota_after_last_user() == ""
+            show(USER.format(t="part 1") + bubble.format(t=prose))
+            assert eng._quota_after_last_user() == prose
+            show(USER.format(t="part 1") + REPLY.format(t="Part 1", src="blob:p1") + bubble.format(t=card))
+            assert outcome(require_fresh_user=True)["vSrc"] == "blob:p1"
             print("PASS DOM: reply after the sent message taken; unmounted history ignored; stale reply rejected; "
                   "chat snapshot logged")
         finally:

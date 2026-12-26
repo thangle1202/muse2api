@@ -45,7 +45,7 @@ class FakePage:
         self.navigations += 1
 
 
-def run(state, videos=1, timeout=60):
+def run(state, videos=1, timeout=60, **open_args):
     clock = Clock()
     eng = MuseEngine.__new__(MuseEngine)
     page = FakePage(clock, state)
@@ -54,7 +54,7 @@ def run(state, videos=1, timeout=60):
     eng._wait_ws_ready = lambda *_a, **_k: None
     eng.attachments = lambda: [VIDEO] * videos
     with patch.object(engine_mod, "time", clock):
-        ok = eng.open_thread(THREAD, timeout=timeout)
+        ok = eng.open_thread(THREAD, timeout=timeout, **open_args)
     return ok, page, clock
 
 
@@ -85,6 +85,12 @@ def test_gives_up_within_the_timeout_and_logs_the_reason(caplog=None):
     assert not ok and page.navigations == 2
     assert clock.now - 1000.0 <= 41
     assert any("no-video-in-history" in m for m in records), records
+
+
+def test_collect_opens_a_chat_that_has_no_video_yet():
+    # videoaiaff 2026-12-26: clip 1 was refused for the weekly limit, so its chat only held text and never opened.
+    ok, page, clock = run(lambda t, n: ready(), videos=0, timeout=25, need_video=False)
+    assert ok and page.navigations == 1 and clock.now - 1000.0 < 10
 
 
 def test_ignores_a_stop_button_that_never_goes_away():

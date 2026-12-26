@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import calendar
 import base64
 import hashlib
 import mimetypes
@@ -82,13 +83,78 @@ class MuseQuotaExhausted(MuseGenerationError):
 QUOTA_REPLY = re.compile(
     r"daily (?:video )?limit|video (?:generation )?limit|(?:usage|generation) limit"
     r"|limit (?:for (?:the last 24 hours|today) )?(?:has been |was |is )?reached|reached (?:your|the) (?:daily |video )*limit"
-    r"|hết lượt|giới hạn (?:tạo video )?(?:trong ngày|hằng ngày|hàng ngày|24 giờ)"
+    r"|hết lượt|giới hạn (?:tạo )?video[^.\n]{0,40}(?:đã hết|hết rồi)|(?:hết|đạt) giới hạn (?:tạo )?video"
+    r"|giới hạn (?:tạo video )?(?:trong ngày|hằng ngày|hàng ngày|24 giờ)"
     r"|额度已用完|次数已用完|额度不足|今日.{0,6}上限|每日.{0,6}上限|已达.{0,4}上限",
     re.I)
 
 
 def is_quota_reply(text: str | None) -> bool:
     return bool(text) and bool(QUOTA_REPLY.search(text))
+
+
+# Muse's own card, not the assistant's prose (live 2026-12-26): "You’ve reached your weekly video generation limit.
+# Upgrade now to create more videos." It is final whatever else the chat shows (Stop button, attached files).
+QUOTA_CARD = re.compile(r"reached your (?:\w+[ -]){0,3}(?:video|generation|usage) (?:generation )?limit", re.I)
+# A weekly (rolling 7-day) limit lasts far longer than the 24-hour one, so the account rests longer.
+WEEKLY_REPLY = re.compile(r"weekly|7[- ]day|hằng tuần|hàng tuần|mỗi tuần|trong tuần|7 ngày|每周|本周|一周", re.I)
+
+
+def is_quota_card(text: str | None) -> bool:
+    return bool(text) and bool(QUOTA_CARD.search(text))
+
+
+def is_weekly_quota(text: str | None) -> bool:
+    return bool(text) and bool(WEEKLY_REPLY.search(text))
+
+
+# Asked in a chat of the account (videoaiaff owner direction 2026-12-26). Live answer on muse9:
+# "LIMIT_RESET=2026-12-30T11:55Z Your account status shows the free weekly limit resets Dec 30 at 11:55 AM UTC".
+LIMIT_QUESTION = (
+    "The time now is {now} UTC. When exactly can this account create videos again? Do not create, retry or schedule "
+    "anything; only check this account's current video generation limit. First line: LIMIT_RESET=<UTC time as "
+    "YYYY-MM-DDTHH:MMZ>, or LIMIT_RESET=now if a video can be made right now, or LIMIT_RESET=unknown if you cannot "
+    "see it. Second line: how you know.")
+LIMIT_ANSWER = re.compile(r"LIMIT_RESET\s*=\s*(now|unknown|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z)", re.I)
+# No video limit is longer than a rolling week; a later time is not believed.
+MAX_LIMIT_SECONDS = 8 * 86400
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+
+def parse_limit_answer(text: str | None, now: float | None = None) -> tuple[str, int | None]:
+    """("now", None), ("later", epoch) or ("unknown", None) from Muse's answer to LIMIT_QUESTION."""
+    now = time.time() if now is None else now
+    m = LIMIT_ANSWER.search(text or "")
+    value = m.group(1).lower() if m else "unknown"
+    if value in ("now", "unknown"):
+        return value, None
+    try:
+        at = calendar.timegm(time.strptime(value[:16], "%Y-%m-%dt%H:%M"))
+    except ValueError:
+        return "unknown", None
+    if at <= now:
+        return "now", None
+    return ("later", at) if at <= now + MAX_LIMIT_SECONDS else ("unknown", None)
+
+
+def settings_reset(quota: dict | None, now: float | None = None) -> int | None:
+    """End (UTC) of the day Settings gives as "Weekly limit resets on Dec 30", or None when absent or not near."""
+    now = time.time() if now is None else now
+    m = re.match(r"([a-z]{3})[a-z]*\.?\s+(\d{1,2})$", str((quota or {}).get("weekly_reset") or "").strip().lower())
+    if not m or m.group(1) not in _MONTHS:
+        return None
+    year = time.gmtime(now).tm_year
+    for y in (year, year + 1):
+        end = calendar.timegm((y, _MONTHS.index(m.group(1)) + 1, int(m.group(2)), 0, 0, 0)) + 86400
+        if now < end <= now + MAX_LIMIT_SECONDS + 86400:
+            return end
+    return None
+
+
+def quota_text(replies) -> str:
+    """The reply (one bubble) that says the video limit is used up, the card first; '' when none does."""
+    replies = [r for r in replies or [] if r]
+    return next((r for r in replies if is_quota_card(r)), "") or next((r for r in replies if is_quota_reply(r)), "")
 
 
 class MusePendingInThread(MuseGenerationError):
@@ -486,10 +552,12 @@ class MuseEngine:
     # still-generating 退回新会话，等 3 分钟实测也没用（Stop 一直不消失），现在不再等 Stop，默认 60 秒只用于页面与历史加载。
     THREAD_OPEN_TIMEOUT = float(os.environ.get("MUSE2API_THREAD_OPEN_TIMEOUT", "60") or 60)
 
-    def open_thread(self, thread_id: str, timeout: float | None = None) -> bool:
+    def open_thread(self, thread_id: str, timeout: float | None = None, need_video: bool = True) -> bool:
         """打开已有会话以便接着生成。等到历史消息与其中的视频附件都加载稳定后才返回 True，
         这样旧视频不会被误认为新成品；打不开（会话不存在/属于别的账号/仍在生成）时返回 False。
-        第一次等待超时后会重新导航一次再等；失败时在日志里写明卡在哪个条件上。"""
+        第一次等待超时后会重新导航一次再等；失败时在日志里写明卡在哪个条件上。
+        need_video=False（补取用）：会话里还没有任何视频也算打开（第一段就因额度用完没做出来时，会话只有文字，
+        以前永远打不开，也就看不到 Muse 的额度提示；videoaiaff 2026-12-26）。"""
         if not self.page or not valid_thread_id(thread_id):
             return False
         target = "/thread/" + thread_id
@@ -537,7 +605,7 @@ class MuseEngine:
                     reason = "no-video-in-history" if not snap[1] else "settling"
                     stable = stable + 1 if snap == last else 0
                     last = snap
-                    if stable >= 3 and snap[1] > 0:
+                    if (stable >= 3 and snap[1] > 0) or (stable >= 8 and not need_video):
                         self._wait_ws_ready(self.page, timeout=12.0)
                         if attempt == 2:
                             log.info("会话 %s 第二次打开成功", thread_id)
@@ -972,6 +1040,7 @@ class MuseEngine:
         stable_src, stable_n = "", 0
         last_mount = 0.0
         last_txt, txt_stable = "", 0
+        quota_seen, quota_n, last_quota_check = "", 0, 0.0
         while time.time() < deadline:
             if stop_event is not None and stop_event.is_set():
                 raise MuseGenerationError("客户端已断开连接，终止生成任务")
@@ -1056,6 +1125,15 @@ class MuseEngine:
                     if stable_n >= 1:
                         return att
             elapsed = time.time() - t_start
+            # 额度用完：Muse 用卡片或文字说明，不再出视频。与附件数、Stop 按钮无关（实测会话里另有一个 markdown 文件，
+            # 旧判断因此失效，白等 8 分钟再补取 20 分钟）。同一条提示连续看到约 6 秒才算，给可能同时到达的视频留时间。
+            if expect == "video" and after_last_user and time.time() - last_quota_check >= 2.0:
+                last_quota_check = time.time()
+                said = self._quota_after_last_user(require_fresh_user)
+                quota_n = quota_n + 1 if said and said == quota_seen else 0
+                quota_seen = said
+                if said and quota_n >= 3:
+                    raise MuseQuotaExhausted(f"账号视频额度已用完: {said[:160]}")
             if on_progress:
                 prog = min(92, int(25 + elapsed * 1.0))
                 try:
@@ -1274,6 +1352,27 @@ class MuseEngine:
         for chunk in self.chat_stream(cookies, prompt, expires, timeout, account_id=account_id):
             out += chunk
         return out
+
+    def ask_video_limit(self, cookies: dict, expires: dict | None = None, account_id: str | None = None,
+                        timeout: int = 90) -> tuple[str, int | None, str]:
+        """在新会话里问 Muse 何时能再做视频（只发文字，不生成）。返回 (now/later/unknown, 时间, 原话)。"""
+        self.ensure_page(cookies, expires, account_id=account_id)
+        self.reset_thread(for_chat=False)
+        self._clear_attachments()
+        base = self._agent_count()
+        question = LIMIT_QUESTION.format(now=time.strftime("%Y-%m-%dT%H:%M", time.gmtime()))
+        if self._send(question) not in ("clicked", "enter-sent"):
+            raise MuseGenerationError("额度询问发送未确认")
+        deadline, text = time.time() + timeout, ""
+        while time.time() < deadline:
+            time.sleep(1.0)
+            cnt, text, _stop = self._poll_chat()
+            if cnt > base and LIMIT_ANSWER.search(text):
+                time.sleep(1.5)  # 等第二行说明写完
+                text = self._poll_chat()[1] or text
+                break
+        kind, at = parse_limit_answer(text)
+        return kind, at, re.sub(r"\s+", " ", text)[:200]
 
     def extract_bytes(self, src: str, expect: str = "image", retries: int = 4):
         last = "未知"
@@ -1532,6 +1631,10 @@ class MuseEngine:
             self.close_dialogs()  # 弹窗留着会让下一段（同一会话）又看到这一段的视频
         if positional:
             self._log_chat_state("after-result", thread_info["thread"])
+            # 成品已取到，但 Muse 同时说额度已用完：这一段照常交付，之后不再用这个账号做视频。
+            said = self._quota_after_last_user(True)
+            if is_quota_card(said):
+                saved["quota_reached"] = said[:160]
         return saved
 
     _MARK_SENT_JS = ("(function(){var n=0;document.querySelectorAll('[class*=chat-user-bubble]')"
@@ -1555,6 +1658,31 @@ class MuseEngine:
             || document.querySelector('button[aria-label*="停止"]'));
         return JSON.stringify({user: !!lastUser, replies: agents.length, txt: txt.slice(-300), stop: stop});
     })()"""
+
+    # 最后一条用户消息之后的每条 Muse 回复（逐条，供额度判断）。fresh：这条用户消息是否本次发出。
+    _REPLIES_JS = """(function(){
+        var users = document.querySelectorAll('[class*=chat-user-bubble]');
+        var lastUser = users.length ? users[users.length-1] : null;
+        var agents = [].slice.call(document.querySelectorAll('div[class*="hatch-agent-bubble-bg"]'))
+            .filter(function(b){ return lastUser && (lastUser.compareDocumentPosition(b) & 4); });
+        var stop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
+            || document.querySelector('button[aria-label*="Stop" i]')
+            || document.querySelector('button[aria-label*="停止"]'));
+        return JSON.stringify({replyList: agents.map(function(b){ return (b.innerText||'').trim().replace(/\\s+/g, ' ').slice(0, 600); }),
+            fresh: !!lastUser && !lastUser.hasAttribute('data-m2a-sent'), stop: stop});
+    })()"""
+
+    def _quota_after_last_user(self, require_fresh_user: bool = False) -> str:
+        """Muse 对最后一条用户消息的回复若说明视频额度已用完，返回那条回复，否则 ''。
+        仍显示 Stop 时只认 Muse 自己的卡片（普通文字可能只是台词或还没写完）。"""
+        try:
+            st = json.loads(self.page.js(self._REPLIES_JS) or "{}")
+        except Exception:  # noqa: BLE001
+            return ""
+        if require_fresh_user and not st.get("fresh"):
+            return ""
+        said = quota_text(st.get("replyList"))
+        return "" if st.get("stop") and not is_quota_card(said) else said
 
     # 补取只短暂占用浏览器：打开会话最多 25 秒、等成品最多 timeout 秒；没有就交给调用方稍后再来。
     COLLECT_OPEN_TIMEOUT = 25.0
@@ -1600,7 +1728,7 @@ class MuseEngine:
         if not valid_thread_id(thread_id):
             raise MuseGenerationError("会话 ID 无效")
         self.ensure_page(cookies, expires, account_id=account_id)
-        if not self.open_thread(thread_id, timeout=self.COLLECT_OPEN_TIMEOUT):
+        if not self.open_thread(thread_id, timeout=self.COLLECT_OPEN_TIMEOUT, need_video=False):
             # 打不开多为仍在生成（Stop 按钮）或历史尚未加载；留给下一次 collect。
             raise MusePendingInThread("会话暂不可读取（可能仍在生成）", thread=thread_id)
         att = self._wait_attachment("", max(5, int(timeout)), expect, after_last_user=True)
@@ -1618,10 +1746,14 @@ class MuseEngine:
                 raise MusePendingInThread("会话中只有先前的成品，新成品尚未出现", thread=thread_id)
             self._remember_result(thread_id, digest)
             return saved
+        self._log_chat_state("collect-empty", thread_id)
         try:
             st = json.loads(self.page.js(self._REPLY_STATE_JS) or "{}")
         except Exception:  # noqa: BLE001
             st = {}
+        if not any(_is_video_att(a) or _is_video_slot(a) for a in self.attachments()):
+            # 会话里还没有视频：只有文字时可能仍在准备第一段，不当作拒绝；额度提示已在上面判断过。
+            raise MusePendingInThread("会话中暂无新的生成结果", thread=thread_id)
         if st.get("replies") and st.get("txt") and not st.get("stop"):
             if is_quota_reply(st.get("txt")):
                 raise MuseQuotaExhausted(f"账号视频额度已用完: {st.get('txt', '')[:120]}")

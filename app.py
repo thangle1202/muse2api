@@ -46,7 +46,7 @@ from pydantic import BaseModel, Field
 
 from config import CFG
 from engine import (ESSENTIAL_COOKIES, MuseAuthError, MuseEngine, MuseGenerationError, MusePendingInThread,
-                    MuseQuotaExhausted,
+                    MuseQuotaExhausted, is_weekly_quota, settings_reset,
                     valid_thread_id)
 from store import Store, account_expiry, min_expiry
 from egress import egress_ip
@@ -143,7 +143,7 @@ class AccountPoolManager:
                 if remaining <= 0:
                     raise MuseGenerationError("等待空闲账号超时，当前所有账号均处于繁忙中")
 
-                # Video: accounts whose video limit is used up rest (store.rest_video); with none left, fail at once.
+                # Video: accounts whose video limit is used up rest (video_rest_until); with none left, fail at once.
                 resting = self.store.video_resting_ids() if kind == "video" else set()
                 if account_id:
                     acc = self.store.get_account(account_id)
@@ -159,8 +159,8 @@ class AccountPoolManager:
                     if usable and all(a["id"] in resting for a in usable):
                         raise MuseQuotaExhausted("所有账号的视频额度都已用完，请稍后再试")
                     blocked = set(self.busy_accounts) | resting
-                    if avoid and any(a.get("enabled", True) and a.get("cookies") and a["id"] not in avoid
-                                     for a in self.store.accounts):
+                    # Resting accounts do not count as "another account": waiting for them would only run out the clock.
+                    if avoid and any(a["id"] not in avoid and a["id"] not in resting for a in usable):
                         blocked |= avoid
                     pref = preferred_id if preferred_id not in blocked else None
                     acc = self.store.pick_account(
@@ -913,12 +913,90 @@ def _is_text_only_refusal(exc) -> bool:
 THREAD_WAIT = int(os.environ.get("MUSE2API_THREAD_WAIT", "120") or 120)
 # How long an account whose video limit is used up is skipped for video (Muse counts a rolling 24 hours).
 QUOTA_REST = int(os.environ.get("MUSE2API_QUOTA_REST", "10800") or 10800)
+# The weekly limit (rolling 7 days) lasts longer. Both are used only until Muse has said when the limit ends.
+WEEKLY_QUOTA_REST = int(os.environ.get("MUSE2API_WEEKLY_QUOTA_REST", "86400") or 86400)
+
+
+# After a limit ends, wait a little before using the account again.
+LIMIT_MARGIN = 300
+# An account being switched on is held this long at most while Muse is asked whether it can make videos.
+VIDEO_CHECK_HOLD = 900
 
 
 def _rest_for_quota(aid: str | None, exc) -> None:
-    if aid:
-        store.rest_video(aid, QUOTA_REST, f"视频额度已用完: {str(exc)[:80]}")
-        log.warning("账号 %s 的视频额度已用完，%s 秒内不再用于视频", aid, QUOTA_REST)
+    """Muse said this account's video limit is used up: skip it for video at once, then ask Muse until when."""
+    if not aid:
+        return
+    now, said = int(time.time()), str(exc)
+    weekly = is_weekly_quota(said)
+    rest = max(QUOTA_REST, WEEKLY_QUOTA_REST) if weekly else QUOTA_REST
+    store.set_video_limit(aid, now + rest, {"kind": "weekly" if weekly else "daily", "since": now, "reset_at": now + rest,
+                                            "source": "default", "checking_until": now + VIDEO_CHECK_HOLD},
+                          f"视频额度已用完: {said[:120]}")
+    log.warning("账号 %s 的视频额度已用完（%s），先停用 %s 秒并询问恢复时间：%s", aid,
+                "weekly" if weekly else "daily", rest, said[:200])
+    _start_video_check(aid, after_card=True)
+
+
+def _start_video_check(aid: str, after_card: bool = False) -> None:
+    threading.Thread(target=_check_video_limit, args=(aid, after_card), daemon=True).start()
+
+
+def _check_video_limit(aid: str, after_card: bool = False) -> str:
+    """Asks Muse when this account can make videos and stores it. Text only: no clip is made and no video quota is used.
+    Right after Muse's own limit card (after_card) an answer without a time cannot end the rest: the reset day in Settings
+    is used, else the rest already stored."""
+    kind, at, said, quota = "unknown", None, "", None
+    started = int(time.time())
+    if GEN_LOCK.acquire(timeout=600):
+        try:
+            acc = ACCOUNT_POOL.acquire(account_id=aid, timeout=300)
+            try:
+                acc = _renew_and_persist(aid, wake_vm=True, force=False) or acc
+                engine.start()
+                kind, at, said = engine.ask_video_limit(acc["cookies"], acc.get("cookies_exp"), account_id=aid)
+                try:
+                    quota = engine.quota(acc["cookies"], acc.get("cookies_exp"))
+                    quota["checked_at"] = int(time.time())
+                    store.update_account(aid, quota=quota)
+                except Exception as exc:  # noqa: BLE001
+                    log.info("账号 %s 的设置页额度未读到: %s", aid, exc)
+                _sync_cookies(aid)
+            finally:
+                ACCOUNT_POOL.release(aid)
+                engine.close_current_page()
+        except MuseAuthError as exc:
+            if "不存在或已禁用" not in str(exc):
+                store.mark(aid, False, str(exc)[:200])
+            log.warning("账号 %s 的视频额度询问失败: %s", aid, exc)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("账号 %s 的视频额度询问失败: %s", aid, exc)
+        finally:
+            GEN_LOCK.release()
+    acc = store.get_account(aid)
+    if not acc:
+        return "gone"
+    limit, now = acc.get("video_limit") or {}, int(time.time())
+    if limit.get("since", 0) > started:
+        return "superseded"  # a newer limit was found meanwhile and has its own check
+    if kind != "later" and not after_card:
+        # Switched on by the admin. Muse says there is no way to see beforehand that a clip will work (live 2026-12-26), so
+        # unless it said "now" the next clip is the trial: made, the mark goes; the limit card, it moves on at once.
+        trial = {"trial": True, "checked_at": now, "said": said} if kind == "unknown" else None
+        store.set_video_limit(aid, 0, trial, "Muse：现在可以做视频" if kind == "now" else "")
+        log.info("账号 %s 已可用于视频（%s）：%s", aid, kind, said)
+        return kind
+    source = "muse"
+    if kind != "later":
+        at, source = settings_reset(quota, now) if limit.get("kind") == "weekly" else None, "settings"
+    if at:
+        store.set_video_limit(aid, at + LIMIT_MARGIN, {"kind": limit.get("kind") or "weekly", "since": limit.get("since") or now,
+                                                       "reset_at": at, "source": source, "said": said, "checked_at": now})
+        log.info("账号 %s 的视频额度恢复时间：%s（%s）%s", aid, time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(at)), source, said)
+        return "later"
+    store.set_video_limit(aid, acc.get("video_rest_until") or 0,
+                          {**{k: v for k, v in limit.items() if k != "checking_until"}, "checked_at": now})
+    return "unknown"
 
 
 def _acquire_thread_account(continue_thread, remaining_wait: int, avoid_ids=None, kind: str | None = None):
@@ -949,7 +1027,15 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
     cur_acc = acc
     last_exc = None
     try:
-        for attempt in range(2):
+        attempt, retries = -1, 0
+        while True:
+            attempt += 1
+            # One other account after an ordinary failure, but every account in turn while the reason is a used-up video
+            # limit (videoaiaff 2026-12-26). Each such account rests, so the loop ends when none is left.
+            if attempt > 0 and not (kind == "video" and isinstance(last_exc, MuseQuotaExhausted)):
+                retries += 1
+                if retries > 1:
+                    break
             if deadline is not None and time.monotonic() >= deadline:
                 raise MuseGenerationError("任务总等待时限已到，停止重试")
             if attempt > 0:
@@ -990,6 +1076,10 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                                       reference_image=reference_image,
                                       **({"thread_id": thread_id} if thread_id else {}))
                 store.mark(cur_acc["id"], True, "")
+                if kind == "video" and res.get("quota_reached"):
+                    _rest_for_quota(cur_acc["id"], res["quota_reached"])
+                elif kind == "video" and (cur_acc.get("video_limit") or {}).get("trial"):
+                    store.set_video_limit(cur_acc["id"], 0, None)  # the trial clip worked
                 _sync_cookies(cur_acc["id"])
                 return res, cur_acc["id"]
             except MusePendingInThread as exc:
@@ -1797,9 +1887,20 @@ def add_account(req: AccountRequest, _=Depends(auth)):
 
 @app.patch("/admin/accounts/{aid}")
 def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
+    before = store.get_account(aid)
+    if not before:
+        raise HTTPException(404, "账号不存在")
+    # An account switched on (e.g. after an upgrade) makes no clip until Muse has been asked whether it can.
+    check = bool(req.enabled) and (not before.get("enabled", True) or aid in store.video_resting_ids())
+    if check:
+        now = int(time.time())
+        store.set_video_limit(aid, max(int(before.get("video_rest_until") or 0), now + VIDEO_CHECK_HOLD),
+                              {**(before.get("video_limit") or {}), "checking_until": now + VIDEO_CHECK_HOLD})
     acc = store.update_account(aid, label=req.label, enabled=req.enabled)
     if not acc:
         raise HTTPException(404, "账号不存在")
+    if check:
+        _start_video_check(aid)
     return {k: v for k, v in acc.items() if k != "cookies"} | {
         "cookie_count": len(acc.get("cookies", {}))}
 
@@ -1848,6 +1949,12 @@ async def test_account(aid: str, _=Depends(auth)):
     res = await asyncio.to_thread(_probe)
     if not res["ok"]:
         return JSONResponse(res, status_code=200)
+    # Signing in says nothing about the video limit: a resting account is asked again (e.g. after an upgrade).
+    if (store.get_account(aid) or {}).get("enabled", True) and aid in store.video_resting_ids():
+        limit = (store.get_account(aid) or {}).get("video_limit") or {}
+        store.update_account(aid, video_limit={**limit, "checking_until": int(time.time()) + VIDEO_CHECK_HOLD})
+        _start_video_check(aid)
+        res["message"] = "会话有效，正在询问视频额度"
     return res
 
 
